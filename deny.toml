@@ -1,0 +1,71 @@
+# The policy of the dependencies of AccessPQ.
+#
+# `cargo deny` enforces it on every pull request. The rules are the ones of
+# the specification (docs/spec.md §11): exact versions, audited sources,
+# permissive licences, and the bans that protect the post-quantum stack.
+
+[graph]
+# The dependencies must be reachable from the target of the workspace.
+targets = [
+    { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "aarch64-unknown-linux-gnu" },
+]
+# The optional features are not built, but they are audited all the same.
+all-features = true
+
+[advisories]
+version = 2
+# The advisories that are known, and not yet fixed, are refused.
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+# The licences of the dependencies: permissive, and compatible with the
+# dual licence of AccessPQ.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+]
+# Every licence that is not in the list is refused: the copyleft licences
+# are therefore excluded, because a dependency with a reciprocal obligation
+# would change the licence of the whole product.
+confidence-threshold = 0.93
+# The exceptions are reviewed, and listed here with their reason.
+exceptions = []
+
+[bans]
+# The bans that protect the post-quantum stack.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+# The crates that must never reach the build.
+deny = [
+    # The crate is not buildable with the rest of the stack, and it has no
+    # ML-KEM support: the ratchet is implemented in src/chat/ratchet.rs.
+    { name = "double-ratchet-2" },
+    # The post-quantum key exchange is mandatory: the classical-only
+    # crates are refused, so that they cannot be selected by mistake.
+    { name = "ring" },
+    { name = "pqcrypto" },
+    { name = "rust-pq" },
+    # The TLS stack is the one of rustls, with the aws-lc-rs provider.
+    { name = "rustls-openssl" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# Only the registry of crates.io is used: a dependency that comes from a
+# git repository cannot be audited with the same rigour.
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

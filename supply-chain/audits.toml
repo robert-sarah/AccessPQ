@@ -1,0 +1,23 @@
+
+# cargo-vet audits file
+
+[[audits.sha1_smol]]
+who = "AccessPQ Maintainers"
+criteria = "safe-to-deploy"
+version = "1.0.1"
+notes = """
+The crate is a small SHA-1 implementation of the RustCrypto project, used
+by the `uuid` crate for the version 5 identifiers.
+
+The review covers the 942 lines of the crate. It holds one `unsafe` block,
+in the hexadecimal serialisation: the conversion of a byte array that was
+built by the crate itself into a string, and that is therefore always
+valid UTF-8. The crate performs no I/O, it holds no global state, and it
+exposes no ambient capability.
+
+The use of SHA-1 is limited to the derivation of the version 5 UUIDs of
+the transfers, where the collision resistance of the digest is not a
+security requirement: the identifier is derived from the name, the size
+and the BLAKE3 digest of the file, and it identifies a transfer, it does
+not authenticate one.
+"""

@@ -1,0 +1,82 @@
+# The fuzzing targets of AccessPQ.
+#
+# The targets run with `cargo +nightly fuzz run <target>`. They need the
+# nightly toolchain, and the sanitizer of the address space.
+
+[package]
+name = "accesspq-fuzz"
+version = "2.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.10"
+arbitrary = { version = "=1.4.2", features = ["derive"] }
+
+[dependencies.accesspq-core]
+path = ".."
+
+[dependencies.serde_json]
+version = "=1.0.154"
+
+# The fuzzing targets are not part of the release build.
+[profile.release]
+debug = 1
+debug-assertions = true
+overflow-checks = true
+incremental = true
+
+
+
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control"
+path = "fuzz_targets/control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sanitize"
+path = "fuzz_targets/sanitize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "resume"
+path = "fuzz_targets/resume.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunk"
+path = "fuzz_targets/chunk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "contacts"
+path = "fuzz_targets/contacts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "identity"
+path = "fuzz_targets/identity.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,124 @@
+[package]
+name = "accesspq-core"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.89"
+description = "AccessPQ — post-quantum security made accessible from the command line"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/accesspq/accesspq"
+homepage = "https://github.com/accesspq/accesspq"
+documentation = "https://docs.rs/accesspq-core"
+readme = "README.md"
+keywords = ["post-quantum", "quic", "tls", "pki", "e2ee"]
+categories = ["cryptography", "network-programming", "command-line-utilities"]
+exclude = ["/.github", "/control", "/tests", "/docs"]
+
+[lib]
+name = "accesspq"
+path = "src/lib.rs"
+
+[[bin]]
+name = "accesspq"
+path = "src/main.rs"
+
+# Exact pins only. Never "*", never a loose range: reproducible builds and
+# auditable supply chain (see docs/spec.md §11 "Dependency policy").
+[dependencies]
+# --- Transport: QUIC v1 (RFC 9000) ---
+quinn = { version = "=0.11.12", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-aws-lc-rs",
+    "log",
+    "bloom",
+] }
+
+# --- TLS 1.3 (RFC 8446) with post-quantum hybrid key exchange ---
+rustls = { version = "=0.23.46", default-features = false, features = [
+    "aws-lc-rs",
+    "prefer-post-quantum",
+    "std",
+    "logging",
+] }
+rustls-pki-types = "=1.15.1"
+
+# --- Cryptography (never re-implemented, always audited upstream) ---
+aes-gcm = "=0.11.1"
+chacha20poly1305 = "=0.11.0"
+ed25519-dalek = { version = "=3.0.0", features = ["rand_core", "pkcs8", "pem", "serde"] }
+blake3 = "=1.8.7"
+sha2 = "=0.11.1"
+hmac = "=0.13.0"
+x25519-dalek = { version = "=3.0.0", features = ["static_secrets", "getrandom"] }
+ml-kem = { version = "=0.3.4", features = ["hazmat", "getrandom"] }
+argon2 = { version = "=0.6.0", default-features = false, features = [
+    "alloc",
+    "getrandom",
+    "password-hash",
+    "zeroize",
+] }
+subtle = "=2.6.1"
+zeroize = { version = "=1.9.1", features = ["derive"] }
+rand = "=0.10.3"
+rand_core = "=0.10.1"
+
+# --- APQ-MP messaging ---
+ciborium = "=0.2.2"
+uuid = { version = "=1.29.0", features = ["v5", "v7", "serde"] }
+
+# --- APQ-FT file transfer ---
+zstd = "=0.14.3"
+
+# --- Chat end-to-end encryption ---
+# NOTE: the upstream `double-ratchet-2` crate is deliberately NOT used.
+# Reason: its only non-yanked release (0.3.6) pins `aes-gcm-siv ^0.10.3`,
+# which pins `zeroize >=1, <1.4`, while the spec's own `ed25519-dalek` (any
+# modern release) and `ml-kem` require `zeroize ^1.5` / `^1.8`. Cargo cannot
+# host both in one graph, so the crate is unbuildable together with the rest
+# of the required stack. It also has no ML-KEM support at all, which makes the
+# mandated "PQ3: X25519 + ML-KEM-768 at every ratchet step" impossible.
+# The ratchet is therefore implemented in `src/chat/ratchet.rs` on top of the
+# same audited primitives Signal itself uses, and is validated against the
+# official Signal Double Ratchet test vectors. See docs/chat.md.
+hkdf = "=0.13.0"
+
+# --- PKI / certificate generation ---
+rcgen = { version = "=0.14.10", default-features = false, features = [
+    "crypto",
+    "pem",
+    "aws_lc_rs",
+] }
+# Exact validity timestamps of the certificates (the same `time` version as
+# the one used by rcgen).
+time = { version = "=0.3.55", default-features = false, features = ["std"] }
+
+# --- CLI and async runtime ---
+clap = { version = "=4.6.7", features = ["derive", "env", "wrap_help"] }
+tokio = { version = "=1.54.1", features = ["full"] }
+
+# --- Logging, serialization, errors ---
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "json"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+thiserror = "=2.0.21"
+anyhow = "=1.0.104"
+toml = "=1.1.6"
+
+# --- Encoding helpers ---
+base64 = "=0.23.1"
+hex = "=0.4.3"
+bytes = "=1.12.1"
+
+[dev-dependencies]
+proptest = "=1.12.0"
+tempfile = "=3.27.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release.build-override]
+opt-level = 3

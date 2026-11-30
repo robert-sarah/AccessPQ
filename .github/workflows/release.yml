@@ -1,0 +1,180 @@
+name: Release
+
+# The distribution of AccessPQ: the node and the control plane are built on
+# a native runner of every platform, tested, and packed with their
+# documentation and their bill of materials.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version of the release (for example 2.0.0)"
+        required: true
+        default: "2.0.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          - name: macos-x86_64
+            os: macos-13
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - name: macos-aarch64
+            os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install the toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      - name: Check the formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all -- --check
+
+      - name: Run the lints
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run the tests of the node
+        run: cargo test --all-targets --locked
+
+      - name: Run the tests of the control plane
+        working-directory: control
+        run: go test -race ./...
+
+      - name: Build the node
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build the control plane
+        working-directory: control
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.os == 'windows-latest' && 'windows' || matrix.os == 'macos-13' && 'darwin' || matrix.os == 'macos-14' && 'darwin' || 'linux' }}
+          GOARCH: ${{ matrix.name == 'linux-aarch64' && 'arm64' || matrix.name == 'macos-aarch64' && 'arm64' || 'amd64' }}
+        run: go build -trimpath -ldflags="-s -w" -o ../control-bin ./cmd/accesspq-control
+
+      - name: Pack the distribution
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version || github.ref_name }}"
+          VERSION="${VERSION#v}"
+          NAME="accesspq-$VERSION-${{ matrix.name }}"
+          STAGE="$RUNNER_TEMP/$NAME"
+          mkdir -p "$STAGE/bin" "$STAGE/docs" "$STAGE/examples"
+
+          if [ "${{ matrix.target }}" = "x86_64-pc-windows-msvc" ]; then
+            cp target/${{ matrix.target }}/release/accesspq.exe "$STAGE/bin/accesspq.exe"
+            cp control-bin.exe "$STAGE/bin/accesspq-control.exe"
+          else
+            cp target/${{ matrix.target }}/release/accesspq "$STAGE/bin/accesspq"
+            cp control-bin "$STAGE/bin/accesspq-control"
+            chmod +x "$STAGE/bin"/*
+          fi
+
+          cp README.md SECURITY.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
+          cp accesspq.example.toml "$STAGE/"
+          cp docs/*.md "$STAGE/docs/"
+          cp scripts/*.sh "$STAGE/examples/"
+
+          # The bill of materials and the signed manifest of the artefacts.
+          if [ "${{ matrix.os }}" != "windows-latest" ]; then
+            "$STAGE/bin/accesspq" sbom generate --output "$STAGE/SBOM.spdx.json" || true
+            "$STAGE/bin/accesspq" keygen audit --output "$STAGE/provenance.key" >/dev/null 2>&1 || true
+            "$STAGE/bin/accesspq" sbom provenance "$STAGE/bin"/* --output "$STAGE/provenance.json" --key "$STAGE/provenance.key" || true
+            rm -f "$STAGE/provenance.key"
+          fi
+
+          cd "$RUNNER_TEMP"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            zip -r "$NAME.zip" "$NAME"
+          else
+            tar -czf "$NAME.tar.gz" "$NAME"
+          fi
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: accesspq-${{ inputs.version || github.ref_name }}-${{ matrix.name }}
+          path: ${{ runner.temp }}/accesspq-*
+          if-no-files-found: error
+
+  checksums:
+    name: Checksums
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the archives
+        uses: actions/download-artifact@v4
+        with:
+          path: archives
+      - name: Compute the digests
+        working-directory: archives
+        run: |
+          set -euo pipefail
+          find . -name "*.tar.gz" -o -name "*.zip" | sort | xargs sha256sum > SHA256SUMS
+          cat SHA256SUMS
+      - name: Upload the digests
+        uses: actions/upload-artifact@v4
+        with:
+          name: accesspq-SHA256SUMS
+          path: archives/SHA256SUMS
+
+  sources:
+    name: Sources
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Pack the project
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version || github.ref_name }}"
+          VERSION="${VERSION#v}"
+          tar --exclude='./target' --exclude='./fuzz/target' --exclude='./fuzz/corpus' \
+              --exclude='./fuzz/artifacts' --exclude='./control/dist' --exclude='./control/bin' \
+              --exclude='./dist' --exclude='./incoming' --exclude='./resume' --exclude='./.accesspq' \
+              --exclude='*/__pycache__' --exclude='./.pytest_cache' --exclude='./.git' \
+              -czf "accesspq-$VERSION-source.tar.gz" .
+      - name: Upload the sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: accesspq-${{ inputs.version || github.ref_name }}-source
+          path: accesspq-*-source.tar.gz

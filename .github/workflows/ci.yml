@@ -1,0 +1,177 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustup component add rustfmt clippy
+
+      - name: Cache the cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+
+      - name: Check the formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run the clippy lints
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Build the documentation
+        run: cargo doc --no-deps --all-features
+
+      - name: Run the tests
+        run: cargo test --all-targets --all-features
+
+      - name: Build the release binary
+        run: cargo build --release --locked
+
+      - name: Check the dependency graph
+        run: |
+          cargo install cargo-deny --locked
+          cargo deny check advisories bans licenses sources
+
+      - name: Audit the dependencies
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
+
+      - name: Vet the build scripts
+        run: |
+          cargo install cargo-vet --locked
+          cargo vet
+      - name: Fuzz the protocol
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --locked
+          for target in frame control sanitize resume chunk contacts identity; do
+            cargo +nightly fuzz run $target -- -max_total_time=60
+          done
+
+  go:
+    name: Go
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: control
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache-dependency-path: control/go.sum
+
+      - name: Check the formatting
+        run: test -z "$(gofmt -l .)"
+
+      - name: Vet the sources
+        run: go vet ./...
+
+      - name: Run the tests
+        run: go test -race -coverprofile=coverage.out ./...
+
+      - name: Build the control plane
+        run: go build -trimpath -ldflags "-s -w" -o bin/accesspq-control ./cmd/accesspq-control
+
+      - name: Upload the coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-coverage
+          path: control/coverage.out
+
+  python:
+    name: Python
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r tests/requirements.txt
+
+      - name: Build the binaries
+        run: |
+          cargo build --release --locked
+          (cd control && go build -o bin/accesspq-control ./cmd/accesspq-control)
+
+      - name: Run the test suites
+        env:
+          ACCESSPQ_BIN: ${{ github.workspace }}/target/release/accesspq
+          ACCESSPQ_CONTROL_BIN: ${{ github.workspace }}/control/bin/accesspq-control
+          ACCESSPQ_FUZZ_ITERATIONS: "10000"
+        run: pytest tests/ -v
+
+  shell:
+    name: Shell and formatting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the end of files
+        run: |
+          find . -type f \( -name "*.rs" -o -name "*.go" -o -name "*.py" -o -name "*.toml" -o -name "*.md" -o -name "*.yml" \) \
+            -not -path "./target/*" -not -path "./control/vendor/*" \
+            | xargs -I{} sh -c 'test -s "{}" || (echo "{} is empty"; exit 1)'
+
+      - name: Check the licence headers
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          missing = []
+          for path in pathlib.Path("src").rglob("*.rs"):
+              if not path.read_text().startswith("//!"):
+                  missing.append(str(path))
+          if missing:
+              raise SystemExit(f"the modules without a documentation header: {missing}")
+          PY
+
+  cross:
+    name: Cross compilation
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}

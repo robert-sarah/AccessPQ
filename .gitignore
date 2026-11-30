@@ -1,0 +1,32 @@
+# The build artefacts.
+/target
+**/*.rs.bk
+
+# The control plane.
+/control/bin
+
+# The runtime files.
+incoming/
+resume/
+*.log
+*.identity
+*.key
+*.crt
+*.crl
+
+# The fuzzing corpora.
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/target/
+
+# The Python suites.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# The editors.
+.idea/
+.vscode/
+*.swp

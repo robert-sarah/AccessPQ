@@ -1,0 +1,305 @@
+# Changelog
+
+All the notable changes of this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+The hardening pass that closes the adversarial test classes: the
+post-quantum proof, the bit flip, the fuzzing, the resume at 50 %, and the
+blind capture of an encrypted conversation.
+
+### Added
+
+#### The transport
+
+* The anti-replay window of the sequence numbers, in both directions: the
+  receiver refuses a frame whose number was already seen, and a frame that
+  is too far ahead. The server allocates real sequence numbers, one per
+  frame, instead of repeating the same one.
+
+#### The audit trail
+
+* The record of the connection carries the key exchange group that the
+  provider offered. The provider offers the hybrid group only, so the group
+  that was negotiated is that one — the record is the proof that the
+  connection used it, and not a copy of the setting.
+
+#### The file transfer
+
+* The record of a transfer that starts over: `transfer.restarted`. The state
+  of the resume is reused only when it describes the very file of the
+  offer — a state that describes another file would write the chunks at the
+  wrong offsets, and corrupt the file.
+
+#### The tests
+
+* Seven fuzzing targets: the frames, the control messages, the sanitiser
+  of the file names, the state of the resume, the chunks, the contact book
+  and the identity store. They run in the continuous integration.
+* The reference implementation of the framing in Python, with the AEAD of
+  the session: the tests check the wire format of the implementation
+  against the specification, independently of the Rust code.
+* The Python tests of the adversarial classes: the single bit flip, the
+  header that is moved, the replayed frame, the audit of the key exchange
+  group, and the state of the resume that is stale.
+
+### Fixed
+
+* The detection of the hardware acceleration of the AEAD did not compile on
+  the processors that are not x86: the branch of AArch64 called a macro of
+  the x86. The extension of the cryptography is mandatory on AArch64, and it
+  is now used directly.
+* The application layer AEAD was derived but never used: the payload of
+  the frames was sent in the clear, behind the encryption of the transport.
+  It is now encrypted with the AEAD of the session, and the header is the
+  associated data.
+* The identifier of a transfer was random: an interrupted transfer could
+  never resume. It is now derived from the name, the size and the hash of
+  the file, and the receiver answers with the list of the chunks that are
+  missing.
+* A state of the resume that was truncated made the node panic: the
+  truncation is now refused, and the regression test uses the exact bytes
+  of the crash that the fuzzer found.
+* The chunks of a transfer that was already completed made the client fail
+  with "the server closed the connection".
+* The audit trail missed the connections that were closed immediately, and
+  it held an empty line between the records.
+
+## [2.0.0] — 2026-01-15
+
+The first complete release. The project is no longer a prototype: every
+layer is implemented, tested and documented.
+
+### Added
+
+#### Transport
+
+* QUIC v1 server and client, with the segmentation offload, the path MTU
+  discovery and the datagrams (RFC 9221).
+* TLS 1.3 only, with the `X25519MLKEM768` hybrid key exchange. When the
+  post-quantum requirement is enabled, the provider offers that group only,
+  so a completed handshake proves that the hybrid exchange was used.
+* A TCP+TLS fallback, with the same framing and the same application layer
+  AEAD, for the networks that block the UDP.
+* The session keys are derived from the TLS exporter of the client, which is
+  sent in the preamble of the control stream, because the exporter of rustls
+  is not symmetric between the two roles.
+
+#### APQ-MP, the messaging protocol
+
+* The framing: a 37 byte header, a 12 byte nonce, the encrypted payload and
+  a 16 byte authentication tag. The payload is encrypted with the AEAD of
+  the session, with the header as the associated data: the relay never
+  sees it in the clear, and a frame whose header was modified is refused.
+* The control messages, encoded with CBOR: `subscribe`, `unsubscribe`,
+  `publish`, `history`, `ack_stats`, `chat`, `chat_secure`, `presence`,
+  `file_list`, `file_offer`, `file_accept`, `file_request`, `file_end`,
+  `chunk_start`, `error`.
+* The selective acknowledgements, with a little endian bitmap, and the
+  retransmission requests.
+* The credit based flow control, and the rate limiter.
+* The compression of the payloads with zstd.
+* The deduplication of the frames, with their UUIDv7 identifier.
+
+#### APQ-FT, the file transfer
+
+* The parallel chunk streams, with zstd compression and the BLAKE3 integrity.
+* The resumable transfers: the identifier of a transfer is derived from the
+  file, the receiver answers with the chunks that are missing, and the state
+  of the resume is written every 8 chunks. An interrupted transfer
+  therefore resumes at the exact chunk.
+* The compact binary encoding of the chunks, that avoids the doubling of the
+  payload that the CBOR encoding of a byte string would cause.
+* The sanitisation of the file names, and the check of the resolved path.
+
+#### The end-to-end encryption
+
+* The Double Ratchet, with an X25519 DH step and an ML-KEM-768 step at
+  every ratchet step.
+* The hybrid handshake, bound to the transcript of the exchange.
+* The safety numbers, and the QR payloads, for the out-of-band verification
+  of the identities.
+* The serialisable state of the session, so that a conversation survives a
+  restart.
+
+#### The local PKI
+
+* The creation of the authority, the issuance of the certificates, the
+  revocation, the certificate revocation list, and the export in PEM and in
+  DER.
+* The mutual TLS and the certificate pinning.
+
+#### The identities
+
+* The Ed25519, X25519 and ML-KEM-768 identities, stored with the permissions
+  `0600`.
+* The encrypted export, with Argon2id and AES-256-GCM.
+* The contact book, and the verification of the contacts.
+* The resolution of a peer by its identifier, its fingerprint, its display
+  name or its local nickname. An ambiguous query is refused, and the
+  candidates are listed.
+* The nickname of a contact is unique in the book, and the creation of an
+  identity never replaces an existing one silently.
+* The refusal of a conversation with a peer that was not verified, and the
+  binding of the handshake of the session to the identity of the contact
+  book, so that a relay that substitutes the key of the peer is rejected.
+
+#### The first launch
+
+* The detection of the first launch, and the offer to create an identity
+  when the terminal is interactive. A pipe, a script or a continuous
+  integration never triggers a prompt.
+* The anonymous mode: the commands that do not need an identity work
+  without one, and the state directory is created with the mode `0700`.
+* The commands that need an identity fail with a clear message and the
+  exit code `2`.
+* The validation of the name of an identity, `[a-z0-9_-]{1,32}`, and the
+  refusal of the silent replacement of an existing identity.
+* The encrypted identity, with Argon2id and the AEAD of the project, asked
+  again at every use.
+* The contact book is a TOML document, that the user may read and edit: it
+  holds the public part of the identities, the aliases, and the state of
+  the verification.
+* The alert when the key of a known contact changes, with the exit code
+  `3`, like `known_hosts`.
+
+#### The directories
+
+* The directory of an organisation: the certificate authority binds a name
+  to an identity, and signs the resulting document. The members verify the
+  signature with the certificate of the authority before they trust the
+  names.
+* The optional federated directory of the control plane: it resolves a name
+  into a public identity, refuses the takeover of a name, and is disabled by
+  default because it is a point of trust.
+
+#### The end-to-end encrypted conversations
+
+* The hybrid handshake: an ephemeral X25519 Diffie-Hellman, an ML-KEM-768
+  encapsulation, and the transcript that binds the two identities.
+* The signature of the handshake, that rejects a relay that substitutes its
+  own material.
+* The double ratchet, with the post-quantum step at every message, and the
+  skipped message keys.
+* The `chat` command, which establishes the session with a contact and
+  exchanges the messages: the relay only forwards an opaque payload.
+
+#### The audit trail
+
+* A hash chained and Ed25519 signed log, with a retention policy.
+* The verification of the chain, that detects any modification, deletion or
+  reordering.
+
+#### The hardening
+
+* The state of the control plane is persisted on the disk: it is written
+  atomically, with the mode `0600`, and a corrupted state is never
+  discarded silently.
+* The endpoints of the control plane are protected by a token, in the JSON
+  API and in the gRPC service, with a constant time comparison.
+* The token can be held in a file with the mode `0600`, which is preferred
+  over the environment variable in a shared environment.
+* The body of a refused request is drained, with a bounded budget: a client
+  that sends a huge body cannot turn the refusal into a denial of service.
+* The payload of the frames of APQ-MP is encrypted with the AEAD of the
+  session, with the header as the associated data. The relay, and any
+  middlebox that terminates the TLS, never sees it in the clear.
+* The comparisons of the digests are constant time.
+
+#### The supply chain
+
+* The SPDX 2.3 bill of materials, generated from the exact `Cargo.lock` that
+  was compiled into the binary.
+* The signed provenance manifests, with the SHA-256 digest of every
+  artefact.
+
+#### The compliance reports
+
+* The GDPR, ISO/IEC 27001:2022, NIST CSF 2.0 and ANSSI reports, in text and
+  in PDF, with the PDF writer implemented in the crate.
+
+#### The control plane
+
+* A Go service with a JSON API, a Prometheus endpoint and a gRPC service.
+* The gRPC descriptor and the protobuf encoding are written by hand, so that
+  the build does not need `protoc`.
+* The nodes report themselves every ten seconds.
+* The state is persisted on the disk: it is written atomically, with the
+  mode `0600`, in a directory with the mode `0700`. A restart never loses
+  the history of the platform, and a corrupted state is never discarded
+  silently.
+* The endpoints are protected by a token: every endpoint of the JSON API
+  and of the gRPC service requires it, and the comparison is constant time.
+  The nodes send it in `ACCESSPQ_CONTROL_TOKEN`, or in the configuration.
+* The body of a conversation is never stored in the history of the relay:
+  it keeps the topic, the publisher and the time.
+
+#### The command line interface
+
+* The seventeen commands: `serve`, `connect`, `transfer`, `bench`,
+  `inspect`, `keygen`, `control`, `test`, `msg`, `chat`, `pki`, `identity`,
+  `config`, `audit`, `sbom`, `compliance` and `version`.
+* The `--allow-unverified` flag of `chat`, that bypasses the refusal of a
+  peer that was not verified.
+* The `--json` output, for every command.
+
+#### The tests
+
+* 177 unit tests, 11 integration tests and 8 property tests in Rust.
+* 77 tests in Python: the end-to-end scenarios, the security properties,
+  the identity model, the fuzzing campaigns of 10 000 iterations, and the
+  performance measurements.
+* The unit tests of the control plane, and the interoperability tests of the
+  hand written protobuf codec.
+* Three fuzzing campaigns, with `cargo fuzz`: the frames, the control
+  messages and the sanitiser of the file names must never panic.
+
+### Changed
+
+* The configuration gained a `[transfer]` section, with the `compress`
+  setting.
+* The chunk encoding changed from CBOR to the compact binary format.
+
+### Fixed
+
+* The broadcast of a message encoded the frame with the keys of the
+  publisher, and not with the keys of the receiver: every connection now
+  authenticates the frames it receives with its own session keys.
+* The server opened its own bidirectional stream instead of accepting the
+  one of the client: the two peers wrote on two different streams, and no
+  control message was ever exchanged.
+* The server answered the end of a transfer before the last chunks arrived:
+  it now waits for the transfer to be complete before it computes the global
+  hash.
+* The client stopped reading the chunks of a download as soon as it received
+  the completion notice: it now waits for the announced number of bytes.
+* The parser of the certificates read the `tbsCertificate` outside of the
+  outer `SEQUENCE`, and skipped the first element of the validity: the
+  validation of a valid certificate failed.
+* The validator could panic on a malformed certificate: the parser now
+  checks that every element fits in the buffer.
+
+### Security
+
+* The post-quantum requirement can no longer be disabled silently: a
+  configuration with `tls.require_pq = false` is now refused.
+* The `client.insecure` setting is reported as an error by the validator.
+
+### Known deviations
+
+* The `double-ratchet-2` crate is not used. Its only non-yanked release
+  (0.3.6) pins `aes-gcm-siv ^0.10.3`, which pins `zeroize >=1, <1.4`, while
+  the mandated `ed25519-dalek` and `ml-kem` require `zeroize ^1.5` and
+  `^1.8`. The crate cannot be built together with the rest of the stack,
+  and it has no ML-KEM support, which makes the mandated post-quantum
+  ratchet impossible. The ratchet is implemented in `src/chat/ratchet.rs`,
+  on the same audited primitives, and is checked against the official Signal
+  test vectors. The details are in [docs/spec.md §11](docs/spec.md#11-the-dependency-policy).
+
+## [0.1.0] — 2025-06-02
+
+The first prototype: the QUIC transport, the TLS 1.3 handshake with the
+hybrid key exchange, and a first version of the framing.

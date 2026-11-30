@@ -1,0 +1,119 @@
+# The example configuration of AccessPQ.
+#
+# Every field has a safe default: an empty file is a valid configuration.
+# Copy this file, adapt it, and check it with `accesspq config validate`.
+
+[server]
+# The address the QUIC endpoint binds to.
+listen = "0.0.0.0:4433"
+# The optional TCP+TLS fallback listener, for the networks that block the UDP.
+# tcp_fallback = "0.0.0.0:4434"
+# The maximum number of concurrently accepted connections.
+max_connections = 10000
+# The QUIC idle timeout, in milliseconds.
+idle_timeout_ms = 30000
+# The QUIC path MTU.
+mtu = 1452
+# Require the segmentation offload of the kernel.
+gso_gro = false
+# The directory where the received files are written.
+file_dir = "./incoming"
+# The largest accepted file, in bytes (8 GiB).
+max_file_size = 8589934592
+# The largest accepted number of chunks per file.
+max_chunks = 131072
+# The directory that holds the resumable transfers.
+resume_dir = "./resume"
+# Compress the file chunks.
+compress = true
+# Act as a blind relay: the bodies of the messages are never stored.
+e2ee_relay = false
+
+[tls]
+# The certificate chain and the private key of the server, in PEM.
+# cert = "~/.accesspq/pki/certs/server.local.crt"
+# key = "~/.accesspq/pki/certs/server.local.key"
+# The ALPN token.
+alpn = "accesspq"
+# Require a certificate from the clients.
+mtls = false
+# The authority that signs the client certificates.
+# ca = "~/.accesspq/pki/ca.crt"
+# Require the post-quantum hybrid key exchange. Disabling it makes the
+# configuration invalid.
+require_pq = true
+# The application layer AEAD: "auto", "aes-gcm" or "chacha20".
+aead = "auto"
+# Enable the 0-RTT early data. It is disabled by default, and it must be
+# restricted to the idempotent operations when it is enabled.
+enable_0rtt = false
+zero_rtt_idempotent_only = true
+# The expected SHA-256 fingerprint of the leaf certificate of the peer.
+# pin = "sha256:1f2e3d4c5b6a7988..."
+# Accept any certificate. Test use only: the validator reports it as an
+# error.
+insecure = false
+
+[client]
+# The default server address.
+# default_server = "127.0.0.1:4433"
+# The name used for the SNI and the validation of the certificate.
+# sni = "server.local"
+# The authority that signs the certificate of the server.
+# ca = "~/.accesspq/pki/ca.crt"
+# Skip the validation of the certificate. Test use only.
+insecure = false
+# The timeout of the connection, in milliseconds.
+timeout_ms = 10000
+
+[control]
+# The URL of the control plane. The node reports itself every ten seconds
+# when it is set.
+url = "http://127.0.0.1:9100"
+# Enable the Prometheus metrics.
+metrics = true
+# The address of the embedded metrics listener.
+metrics_addr = "127.0.0.1:9101"
+
+[logging]
+# The level: "error", "warn", "info", "debug" or "trace".
+level = "info"
+# Emit the logs as JSON lines.
+json = false
+# Redact the sensitive values in the logs.
+redact = true
+# An optional log file.
+# file = "/var/log/accesspq/accesspq.log"
+
+[audit]
+# Enable the signed audit trail.
+enabled = true
+# The Ed25519 key that signs the audit records.
+# signing_key = "~/.accesspq/audit/audit.key"
+# The retention period, in days.
+retention_days = 365
+# The delay after which the signing key must be rotated, in days.
+key_rotation_days = 90
+
+[messaging]
+# The largest payload of a message, in bytes.
+max_size = 1048576
+# The credit based flow control window, in bytes.
+credit_window = 1048576
+# The maximum number of messages per second and per session. 0 disables the
+# limit.
+# rate_limit = 100.0
+# Compress the payloads larger than 1 KiB.
+compress = true
+
+[transfer]
+# The size of a chunk, in bytes.
+chunk_size = 65536
+# The number of parallel chunk streams.
+chunks = 8
+# Verify the global hash after the reception.
+verify = true
+# Compress the chunks before sending them.
+compress = true
+# The maximum bandwidth, in bytes per second. 0 means unlimited.
+max_bandwidth = 0
