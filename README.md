@@ -85,7 +85,7 @@ macOS, the state of the node, the control plane — are in
 ### From the sources
 
 ```bash
-git clone https://github.com/accesspq/accesspq
+git clone https://github.com/robert-sarah/accesspq
 cd accesspq
 cargo build --release
 ./target/release/accesspq version
