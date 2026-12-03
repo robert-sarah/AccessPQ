@@ -125,6 +125,13 @@ jobs:
           cargo build --release --locked
           (cd control && go build -o bin/accesspq-control ./cmd/accesspq-control)
 
+      - name: Enable loopback packet capture for security tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes tcpdump libcap2-bin
+          sudo setcap cap_net_raw+eip "$(command -v tcpdump)"
+          sudo setcap cap_net_raw+eip "$(python -c 'import sys; print(sys.executable)')"
+
       - name: Run the test suites
         env:
           ACCESSPQ_BIN: ${{ github.workspace }}/target/release/accesspq
