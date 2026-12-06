@@ -535,8 +535,10 @@ pub enum SbomAction {
         #[arg(short, long, default_value = "provenance.json")]
         output: PathBuf,
         /// Path of the signing key.
+        ///
+        /// A provenance manifest is always signed: the key is required.
         #[arg(long)]
-        key: Option<PathBuf>,
+        key: PathBuf,
     },
     /// Verify a signed manifest.
     Verify {
@@ -573,10 +575,10 @@ pub fn sbom(args: SbomArgs, config: &Config, json: bool) -> Result<i32> {
         } => {
             let mut manifest = crate::sbom::Manifest::new("accesspq", crate::VERSION, &artifacts)?;
 
-            if let Some(key_path) = key {
-                let signing = crate::audit::log::load_key(&key_path)?;
-                manifest.sign(&signing);
-            }
+            // A manifest is signed, or it proves nothing: the command
+            // refuses to write an unsigned one.
+            let signing = crate::audit::log::load_key(&key)?;
+            manifest.sign(&signing);
 
             let text = serde_json::to_string_pretty(&manifest)
                 .map_err(|e| Error::other(format!("cannot serialise the manifest: {e}")))?;
@@ -594,11 +596,18 @@ pub fn sbom(args: SbomArgs, config: &Config, json: bool) -> Result<i32> {
 
             let signed = manifest.verify();
             let failures = crate::sbom::verify_artifacts(&manifest, &directory)?;
+            let unsigned = manifest.signature.is_none() || manifest.public_key.is_none();
 
             crate::cli::output(json, &(signed, &failures), |(signed, failures)| {
                 println!(
                     "signature       : {}",
-                    if *signed { "valid" } else { "INVALID" }
+                    if *signed {
+                        "valid"
+                    } else if unsigned {
+                        "UNSIGNED"
+                    } else {
+                        "INVALID"
+                    }
                 );
                 for failure in failures.iter() {
                     println!("  failure : {failure}");
