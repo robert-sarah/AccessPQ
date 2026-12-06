@@ -210,6 +210,8 @@ impl Pki {
 
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let (serial, serial_hex) = random_serial_hex();
+        params.serial_number = Some(serial);
         params.distinguished_name.push(DnType::CommonName, name);
         params
             .distinguished_name
@@ -220,8 +222,9 @@ impl Pki {
             KeyUsagePurpose::DigitalSignature,
         ];
         let now = crate::util::now_secs();
+        let not_after = now + 365 * 10 * 86_400;
         params.not_before = timestamp(now);
-        params.not_after = timestamp(now + 365 * 10 * 86_400);
+        params.not_after = timestamp(not_after);
 
         let certificate = params
             .self_signed(&key)
@@ -254,12 +257,9 @@ impl Pki {
         Ok(CertificateRecord {
             common_name: name.to_string(),
             sans: Vec::new(),
-            serial: hex::encode(certificate.der().as_ref()),
-            not_before: "2020-01-01T00:00:00Z".to_string(),
-            not_after: format!(
-                "{}-01-01T00:00:00Z",
-                crate::util::now_secs() / 86_400 + 365 * 10
-            ),
+            serial: serial_hex,
+            not_before: crate::util::format_rfc3339(now),
+            not_after: crate::util::format_rfc3339(not_after),
             revoked: false,
             revoked_reason: None,
             revoked_at: None,
@@ -287,8 +287,8 @@ impl Pki {
         if key_type != KeyType::Ed25519 {
             return Err(Error::pki(
                 "the directory of an organisation requires an Ed25519 authority; \
-                 the authority of this directory uses another key type"
-                    .to_string(),
+                 the authority of this directory uses another key type. Create it \
+                 with `accesspq pki init --key-type ed25519`",
             ));
         }
         let pem = crate::util::read_to_string(&self.ca_key_path())?;
@@ -475,7 +475,8 @@ impl Pki {
                 .distinguished_name
                 .push(DnType::OrganizationName, index.ca.name.clone());
         }
-        params.serial_number = Some(random_serial());
+        let (serial, serial_hex) = random_serial_hex();
+        params.serial_number = Some(serial);
         params.is_ca = IsCa::ExplicitNoCa;
         params.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,
@@ -528,7 +529,7 @@ impl Pki {
         let record = CertificateRecord {
             common_name: common_name.clone(),
             sans: sans.to_vec(),
-            serial: hex::encode(certificate.der().as_ref()),
+            serial: serial_hex,
             not_before: crate::util::format_rfc3339(now as u64),
             not_after: crate::util::format_rfc3339((now + days * 86_400) as u64),
             revoked: false,
@@ -717,10 +718,15 @@ impl ExportFormat {
     }
 }
 
+/// Generate a random 128 bit serial number, and its hexadecimal form.
+fn random_serial_hex() -> (SerialNumber, String) {
+    let bytes = crate::crypto::random::random_array::<16>();
+    (SerialNumber::from_slice(&bytes), hex::encode(bytes))
+}
+
 /// Generate a random 128 bit serial number.
 fn random_serial() -> SerialNumber {
-    let bytes = crate::crypto::random::random_array::<16>();
-    SerialNumber::from_slice(&bytes)
+    random_serial_hex().0
 }
 
 /// Build a distinguished name from a common name and an organisation.

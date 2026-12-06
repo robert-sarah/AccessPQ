@@ -32,11 +32,12 @@ The root can be changed with the `--root` option of every command.
 ## 2. The creation of the authority
 
 ```bash
-accesspq pki init "My Organisation CA" --key-type p256
+accesspq pki init "My Organisation CA"
 ```
 
-The key type is either `p256` (ECDSA P-256, the default, accepted by every
-client) or `ed25519` (smaller and faster, but not accepted by every client).
+The key type is either `ed25519` (the default: the signed directory of an
+organisation requires an Ed25519 authority) or `p256` (ECDSA P-256,
+accepted by every legacy client).
 
 The authority certificate:
 

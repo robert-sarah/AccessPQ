@@ -181,7 +181,10 @@ pub enum PkiAction {
         #[arg(default_value = "AccessPQ Local CA")]
         name: String,
         /// The algorithm of the key: `p256` or `ed25519`.
-        #[arg(long, default_value = "p256")]
+        ///
+        /// Ed25519 is the default: the signed directory of an
+        /// organisation requires an Ed25519 authority.
+        #[arg(long, default_value = "ed25519")]
         key_type: String,
         /// Directory of the authority.
         #[arg(short, long)]
