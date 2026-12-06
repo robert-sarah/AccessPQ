@@ -85,6 +85,69 @@ impl IdentityPublic {
     }
 }
 
+/// Parse the public part of an identity, shared as a file.
+///
+/// Two shapes are accepted: the `public` member of an exported identity
+/// (the keys are raw bytes), and the public document written beside the
+/// identity in the store (the keys are hexadecimal). The identifier and
+/// the fingerprint of the document are derived from the keys: when they
+/// are present, they are checked.
+pub fn parse_public_identity(text: &str) -> Result<IdentityPublic> {
+    if let Ok(record) = serde_json::from_str::<IdentityRecord>(text) {
+        return Ok(record.public);
+    }
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| Error::Other(format!("invalid public identity: {e}")))?;
+    if let Ok(public) = serde_json::from_value::<IdentityPublic>(value.clone()) {
+        return Ok(public);
+    }
+
+    // The public document of the store: the keys are hexadecimal.
+    let hex_key = |field: &str| -> Result<Vec<u8>> {
+        let text = value
+            .get(field)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::Other(format!("the public identity has no {field}")))?;
+        hex::decode(text.trim())
+            .map_err(|_| Error::Other(format!("invalid hexadecimal key {field}")))
+    };
+    let name = value
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Error::Other("the public identity has no name".to_string()))?
+        .to_string();
+    let ed25519: [u8; 32] = hex_key("ed25519")?
+        .try_into()
+        .map_err(|_| Error::Other("invalid Ed25519 public key length".to_string()))?;
+    let x25519: [u8; 32] = hex_key("x25519")?
+        .try_into()
+        .map_err(|_| Error::Other("invalid X25519 public key length".to_string()))?;
+    let mlkem = hex_key("mlkem")?;
+    let public = IdentityPublic {
+        name,
+        ed25519,
+        x25519,
+        mlkem,
+        created_at: value.get("created_at").and_then(|v| v.as_u64()).unwrap_or(0),
+        label: None,
+    };
+    if let Some(identifier) = value.get("identifier").and_then(|v| v.as_str())
+        && identifier != public.identifier()
+    {
+        return Err(Error::Other(format!(
+            "the identifier {identifier} does not match the keys of the public identity"
+        )));
+    }
+    if let Some(fingerprint) = value.get("fingerprint").and_then(|v| v.as_str())
+        && fingerprint != public.fingerprint()
+    {
+        return Err(Error::Other(format!(
+            "the fingerprint {fingerprint} does not match the keys of the public identity"
+        )));
+    }
+    Ok(public)
+}
+
 /// A long term identity: the public part plus the secret keys.
 pub struct Identity {
     /// The public part.
@@ -724,6 +787,40 @@ mod tests {
 
         // An unknown query is refused.
         assert!(book.resolve("nobody").is_err());
+    }
+
+    #[test]
+    fn a_public_identity_is_parsed_from_both_formats() {
+        let identity = Identity::generate("carol").unwrap();
+
+        // The public document of the store: hexadecimal keys.
+        let document = serde_json::json!({
+            "name": "carol",
+            "identifier": identity.public.identifier(),
+            "fingerprint": identity.public.fingerprint(),
+            "ed25519": hex::encode(identity.public.ed25519),
+            "x25519": hex::encode(identity.public.x25519),
+            "mlkem": hex::encode(&identity.public.mlkem),
+            "created_at": identity.public.created_at,
+        });
+        let parsed = parse_public_identity(&document.to_string()).unwrap();
+        assert_eq!(parsed, identity.public);
+
+        // An identifier that does not match the keys is refused.
+        let tampered = serde_json::json!({
+            "name": "carol",
+            "identifier": "carol@0000000000000000",
+            "fingerprint": identity.public.fingerprint(),
+            "ed25519": hex::encode(identity.public.ed25519),
+            "x25519": hex::encode(identity.public.x25519),
+            "mlkem": hex::encode(&identity.public.mlkem),
+        });
+        assert!(parse_public_identity(&tampered.to_string()).is_err());
+
+        // The raw form of an exported identity.
+        let raw = serde_json::to_string(&identity.public).unwrap();
+        let parsed = parse_public_identity(&raw).unwrap();
+        assert_eq!(parsed, identity.public);
     }
 
     #[test]

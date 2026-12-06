@@ -676,9 +676,10 @@ pub fn identity(args: IdentityArgs, config: &Config, json: bool) -> Result<i32> 
                 Error::usage("the file of the public identity is required: use --input")
             })?;
             let text = crate::util::read_to_string(&input)?;
-            let record: crate::identity::IdentityRecord = serde_json::from_str(&text)
-                .map_err(|e| Error::other(format!("invalid identity file: {e}")))?;
-            let remote = record.public;
+            // Both sharing formats are accepted: the exported record and
+            // the public document written beside the identity.
+            let remote = crate::identity::parse_public_identity(&text)
+                .map_err(|e| Error::other(format!("invalid public identity: {e}")))?;
             store.add_contact(remote.clone(), alias.clone())?;
             let sas = crate::identity::sas(&local.public, &remote);
             println!("contact added  : {}", remote.identifier());
