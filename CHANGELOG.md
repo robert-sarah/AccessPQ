@@ -81,6 +81,43 @@ blind capture of an encrypted conversation.
   answer of the handshake now carries no message, as the specification
   already said, and the conversation starts silently. The empty payloads
   are the protocol answers, and are neither printed nor counted.
+* `audit rotate` replaced the signing key and the whole trail became
+  unverifiable: the verification used the key of the day alone. The key
+  that is retired is now archived in a keyring (`audit.keys`) next to the
+  signing key, the records carry the fingerprint of their key
+  (`key_id`, signed with the record), and the verification walks the
+  whole trail with the key of the day and the retired keys. The records
+  of the old format, without `key_id`, verify as they always did.
+* `sbom provenance` wrote a silently unsigned manifest when `--key` was
+  missing: the verification then failed with a bare `INVALID`. The key is
+  now required, and `sbom verify` distinguishes an unsigned manifest from
+  an invalid signature.
+* `transfer download --output` was a directory whatever the path: a file
+  name silently became a directory. The destination is now the file to
+  write, or the directory that receives it when it is an existing
+  directory (or ends with a separator).
+* `identity add --input` refused the public document written beside the
+  identity in the store (`missing field version`): only the exported form
+  was accepted. Both sharing formats are now accepted, and the identifier
+  and the fingerprint of the document are checked against the keys.
+* `pki init` created a P-256 authority by default, and the signed
+  directory of an organisation requires Ed25519: the first step of the
+  organisation flow failed on a fresh install. Ed25519 is now the
+  default, and the error message names the command that creates a
+  suitable authority.
+* `pki init` and `pki issue` recorded the whole DER of the certificate in
+  the `serial` field, and the authority record held a validity of
+  "24443-01-01" — a day count printed as a year. The serial is now a real
+  128 bit serial number, shared with the certificate, and the validity
+  window of the record is the one of the certificate.
+* The audit trail recorded `transfer.completed` once per parallel chunk
+  stream: eight identical records for one transfer. The completion is now
+  recorded once, when the file is verified, and the record carries the
+  number of chunks of the file.
+* The diagram of the frame header of `docs/spec.md` drew a 8 byte
+  sequence number, where the implementation uses a 4 byte one. The
+  diagram is now an exact offset table, and the module documentation of
+  the framing shows the nonce and the ciphertext.
 
 ## [2.0.0] — 2026-01-15
 

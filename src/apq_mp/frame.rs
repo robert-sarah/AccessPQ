@@ -10,14 +10,17 @@
 //! │  timestamp  : 8 octets  (ms epoch, u64 BE)   │
 //! │  seq        : 4 octets  (u32, monotone)      │
 //! │  payload_len: 4 octets  (u32 BE)             │
-//! │  payload    : N octets  (CBOR or binary)     │
-//! │  mac        : 16 octets (HMAC-SHA256 tronqué) │
+//! │  nonce      : 12 octets (aleatoire)          │
+//! │  payload    : N octets  (chiffre, AEAD)      │
+//! │  tag        : 16 octets (HMAC-SHA256 tronqué) │
 //! └──────────────────────────────────────────────┘
 //! ```
 //!
-//! The MAC covers the header and the payload with a per-session key derived
-//! from the QUIC TLS exporter, so a frame cannot be replayed or modified
-//! outside of the session it belongs to.
+//! The header is 37 bytes long. The payload is encrypted with the AEAD of
+//! the session, and the tag is the truncated HMAC of the header, the nonce
+//! and the ciphertext, with a per-session key derived from the QUIC TLS
+//! exporter: a frame cannot be replayed or modified outside of the session
+//! it belongs to.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;

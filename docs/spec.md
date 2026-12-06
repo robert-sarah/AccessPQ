@@ -120,32 +120,22 @@ peers.
 
 ### 4.1 The frame layout
 
-```
- 0                   1                   2                   3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                       Magic ('AP')                           |   0
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|    Version    |    Type      |     Flags    |  Message ID (16)  |   4
-|                          (UUIDv7)                            |   8
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |  16
-|                     Timestamp (ms, BE)                        |  20
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |  24
-|                    Sequence number (BE)                      |  28
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                     Payload length (BE)                      |  32
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                    Nonce (12)                                |  36
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |
-|                     Ciphertext                                |
-|                                                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                    Authentication tag (16)                    |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-```
+The fields follow each other, without padding. The offsets are in bytes
+from the beginning of the frame:
+
+| Offset | Length | Field |
+|-------:|-------:|-------|
+|      0 |      2 | Magic `0x41 0x50` ("AP") |
+|      2 |      1 | Version (`0x01`) |
+|      3 |      1 | Type (§4.2) |
+|      4 |      1 | Flags (§4.3) |
+|      5 |     16 | Message identifier (UUIDv7) |
+|     21 |      8 | Timestamp (milliseconds since the Unix epoch, big endian) |
+|     29 |      4 | Sequence number (u32, big endian) |
+|     33 |      4 | Payload length (u32, big endian) |
+|     37 |     12 | Nonce (12 random bytes, one per frame) |
+|     49 |      N | Ciphertext |
+|  49+N |     16 | Authentication tag |
 
 * the **magic** is `AP` (`0x41 0x50`);
 * the **version** is `0x01`;
@@ -153,7 +143,8 @@ peers.
 * the **flags** are the bits of §4.3;
 * the **message identifier** is a UUIDv7, so the frames are time ordered;
 * the **timestamp** is in milliseconds since the Unix epoch;
-* the **sequence number** increases by one per frame, per direction;
+* the **sequence number** is a 32 bit integer, and increases by one per
+  frame, per direction;
 * the **payload length** is the number of bytes of the **clear** payload;
 * the **nonce** is 12 random bytes, one per frame;
 * the **ciphertext** is the payload, encrypted with the AEAD of the session
@@ -388,12 +379,21 @@ Every record is a JSON document, one per line:
 
 ```json
 {"version":1,"sequence":42,"timestamp":1730000000000,"event":"transfer.completed",
- "detail":"id=… hash_verified=true","previous":"<sha256 of the previous record>","signature":"<hex>"}
+ "detail":"id=… hash_verified=true","previous":"<sha256 of the previous record>",
+ "signature":"<hex>","key_id":"<fingerprint of the signing key>"}
 ```
 
 The `previous` field holds the digest of the signed bytes of the previous
 record, so the trail is a hash chain. The signature is an Ed25519 signature
 over the signed bytes of the record, the signature excluded.
+
+The `key_id` field holds the fingerprint of the key that signed the record,
+and is covered by the signature. The signing key rotates, and the trail
+survives the rotation: the key that is retired is archived in a keyring
+(`audit.keys`) next to the signing key, and the verification walks the
+whole trail with the key of the day and the retired keys. The records that
+predate the `key_id` field carry none, and are verified against every key
+of the keyring.
 
 The verification **MUST** fail as soon as one record is modified, removed or
 reordered.
@@ -407,7 +407,8 @@ The bill of materials is an SPDX 2.3 document, generated from the exact
 the artefacts that are running.
 
 The provenance manifest lists the SHA-256 digest of every artefact of a
-release, and **MAY** be signed with an Ed25519 key.
+release, and is signed with an Ed25519 key: `sbom provenance` refuses to
+write an unsigned manifest.
 
 ---
 
