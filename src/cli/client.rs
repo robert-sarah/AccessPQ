@@ -578,31 +578,35 @@ pub fn chat(args: ChatArgs, config: &Config, json: bool) -> Result<i32> {
                                     chat.accept_answer(&handshake)?;
                                 }
                             } else {
+                                // The answer completes the session. It
+                                // carries no user message: the client
+                                // never speaks for its user, the
+                                // conversation starts silently.
                                 let (mut chat, answer) =
                                     crate::chat::ChatSession::accept(&identity, &peer, &handshake)?;
-                                let reply = chat.encrypt(&format!(
-                                    "hello {}, this is {}",
-                                    peer.name, identity.public.name
-                                ))?;
                                 client
                                     .send_control(
                                         &crate::apq_mp::control::ControlMessage::ChatSecure {
                                             conversation: args.conversation.clone(),
-                                            payload: reply,
+                                            payload: String::new(),
                                             handshake: Some(encode_handshake(&answer)?),
                                         },
                                     )
                                     .await?;
-                                sent += 1;
                                 session = Some(chat);
                             }
                         }
 
                         if let Some(chat) = session.as_mut()
+                            && !payload.is_empty()
                             && let Ok(plaintext) = chat.decrypt(&payload)
                         {
-                            println!("[{}] {}", entry.publisher, plaintext);
-                            received += 1;
+                            // An empty plaintext is a protocol answer, not
+                            // a message of the peer.
+                            if !plaintext.is_empty() {
+                                println!("[{}] {}", entry.publisher, plaintext);
+                                received += 1;
+                            }
                         }
                     } else {
                         // A message that is not encrypted is refused: the
