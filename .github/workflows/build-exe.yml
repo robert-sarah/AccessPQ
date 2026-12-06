@@ -50,7 +50,7 @@ jobs:
           CGO_ENABLED: '0'
           GOOS: windows
           GOARCH: amd64
-        run: go build -trimpath -ldflags="-s -w" -o ../control-bin ./cmd/accesspq-control
+        run: go build -trimpath -ldflags="-s -w" -o ../control-bin.exe ./cmd/accesspq-control
 
       # Meme layout que scripts/dist.sh et que le job windows de release.yml.
       - name: Pack the distribution
@@ -61,14 +61,24 @@ jobs:
           NAME="accesspq-$VERSION-windows-x86_64"
           STAGE="$RUNNER_TEMP/$NAME"
           mkdir -p "$STAGE/bin" "$STAGE/docs" "$STAGE/examples"
+          ls -la target/x86_64-pc-windows-msvc/release/accesspq.exe
           cp target/x86_64-pc-windows-msvc/release/accesspq.exe "$STAGE/bin/accesspq.exe"
-          cp control-bin.exe "$STAGE/bin/accesspq-control.exe"
+          # Sur Windows, `go build -o` sans extension ne rajoute pas .exe : on accepte les deux.
+          ls -la control-bin*
+          if [ -f control-bin.exe ]; then cp control-bin.exe "$STAGE/bin/accesspq-control.exe"; elif [ -f control-bin ]; then cp control-bin "$STAGE/bin/accesspq-control.exe"; else echo "binaire du plan de controle introuvable"; exit 1; fi
           cp README.md SECURITY.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
           cp accesspq.example.toml "$STAGE/"
           cp docs/*.md "$STAGE/docs/"
           cp scripts/*.sh "$STAGE/examples/"
           cd "$RUNNER_TEMP"
-          7z a -tzip "$NAME.zip" "$NAME" > /dev/null
+          if command -v 7z > /dev/null 2>&1; then
+            7z a -tzip "$NAME.zip" "$NAME"
+          elif command -v zip > /dev/null 2>&1; then
+            zip -r "$NAME.zip" "$NAME"
+          else
+            powershell -NoProfile -Command "Compress-Archive -Path '$NAME' -DestinationPath '$NAME.zip' -Force"
+          fi
+          test -f "$NAME.zip"
           mkdir -p "$GITHUB_WORKSPACE/dist-out"
           cp "$NAME.zip" "$GITHUB_WORKSPACE/dist-out/"
           echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
