@@ -67,6 +67,20 @@ blind capture of an encrypted conversation.
   with "the server closed the connection".
 * The audit trail missed the connections that were closed immediately, and
   it held an empty line between the records.
+* `msg history` printed nothing: the client waited for a control answer,
+  where the server answers with a `ServerMessage::History` frame, and the
+  entries were then discarded. The client now waits for the right answer,
+  prints the entries in the order of the events, and fails loudly when the
+  server does not answer instead of printing an empty history.
+* `control metrics` asked the JSON API of the control plane, which does not
+  serve the metrics: the answer was a 404. The command now queries the
+  Prometheus endpoint (`control.metrics_addr`), where the metrics live, and
+  reports that the endpoint is disabled when `control.metrics` is off.
+* The chat answered a new session with a hard coded greeting, `hello <peer>,
+  this is <me>`: a message the user never wrote, counted as sent. The
+  answer of the handshake now carries no message, as the specification
+  already said, and the conversation starts silently. The empty payloads
+  are the protocol answers, and are neither printed nor counted.
 
 ## [2.0.0] — 2026-01-15
 

@@ -53,7 +53,9 @@ signature = Ed25519(identity, "accesspq chat handshake v1" || session
 
 The responder checks the signature before it uses the material. It answers
 with its own handshake, which carries **no ciphertext** — the responder does
-not encapsulate — but is signed the same way. The initiator checks that the
+not encapsulate — and **no message**: the client never speaks for its user,
+and the conversation starts silently. The answer is signed the same way.
+The initiator checks that the
 answer refers to the same session and to the same peer, and that it is
 signed by the key of that peer. A relay that substitutes its own material
 therefore obtains a session that neither peer accepts.
