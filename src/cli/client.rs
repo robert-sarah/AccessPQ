@@ -279,13 +279,44 @@ pub fn msg(args: MsgArgs, config: &Config, json: bool) -> Result<i32> {
             } => {
                 let mut client = connect_client(&server, config).await?;
                 client.history(&topic, limit).await?;
-                let entries = client
-                    .wait_for_control(Duration::from_secs(10), |message| {
-                        matches!(message, crate::apq_mp::control::ControlMessage::Ok { .. })
-                    })
-                    .await;
-                let _ = entries;
+                // The answer is a server message, not a control answer: the
+                // entries come back in a `ServerMessage::History` frame.
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let mut answered = false;
+                let mut entries: Vec<crate::apq_mp::control::HistoryEntry> = Vec::new();
+                while !answered {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match client.recv(remaining.min(Duration::from_secs(1))).await {
+                        Ok(Some(crate::apq_mp::control::ServerMessage::History(found))) => {
+                            // The server answers with the newest entries
+                            // first; the history is printed in the order of
+                            // the events.
+                            entries = found;
+                            entries.reverse();
+                            answered = true;
+                        }
+                        Ok(Some(_)) => continue,
+                        Ok(None) => break,
+                        Err(_) => continue,
+                    }
+                }
                 client.close();
+                if !answered {
+                    return Err(crate::error::Error::transport(
+                        "timed out while waiting for the history of the server",
+                    ));
+                }
+                crate::cli::output(json, &entries, |entries| {
+                    for entry in entries {
+                        println!(
+                            "[{}] {}: {}",
+                            entry.timestamp, entry.publisher, entry.body
+                        );
+                    }
+                });
                 Ok(0)
             }
             MsgAction::Stats { server } => {
