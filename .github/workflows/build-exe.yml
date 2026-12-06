@@ -1,0 +1,111 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['main']
+    paths:
+      - '.github/workflows/build-exe.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-exe
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-win:
+    name: Build Windows x64 (accesspq + accesspq-control)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache the cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: accesspq-win-build
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache-dependency-path: control/go.sum
+
+      - name: Build the node (accesspq.exe)
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Build the control plane (accesspq-control.exe)
+        working-directory: control
+        env:
+          CGO_ENABLED: '0'
+          GOOS: windows
+          GOARCH: amd64
+        run: go build -trimpath -ldflags="-s -w" -o ../control-bin ./cmd/accesspq-control
+
+      # Meme layout que scripts/dist.sh et que le job windows de release.yml.
+      - name: Pack the distribution
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          NAME="accesspq-$VERSION-windows-x86_64"
+          STAGE="$RUNNER_TEMP/$NAME"
+          mkdir -p "$STAGE/bin" "$STAGE/docs" "$STAGE/examples"
+          cp target/x86_64-pc-windows-msvc/release/accesspq.exe "$STAGE/bin/accesspq.exe"
+          cp control-bin.exe "$STAGE/bin/accesspq-control.exe"
+          cp README.md SECURITY.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
+          cp accesspq.example.toml "$STAGE/"
+          cp docs/*.md "$STAGE/docs/"
+          cp scripts/*.sh "$STAGE/examples/"
+          cd "$RUNNER_TEMP"
+          7z a -tzip "$NAME.zip" "$NAME" > /dev/null
+          mkdir -p "$GITHUB_WORKSPACE/dist-out"
+          cp "$NAME.zip" "$GITHUB_WORKSPACE/dist-out/"
+          echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Generate the SHA256 checksums
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE/dist-out"
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload the artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: accesspq-windows-x86_64
+          path: dist-out/*
+          if-no-files-found: error
+
+      - name: Create the prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.RELEASE_VERSION }}-build
+          name: AccessPQ v${{ env.RELEASE_VERSION }} (Windows x64)
+          body: |
+            Build automatique de la branche `main` de ce depot (code version **${{ env.RELEASE_VERSION }}**).
+
+            Contenu de l'archive `accesspq-${{ env.RELEASE_VERSION }}-windows-x86_64.zip` :
+            - `bin/accesspq.exe` : le noeud AccessPQ (CLI, Rust)
+            - `bin/accesspq-control.exe` : le plan de controle (Go)
+            - README, CHANGELOG, licences, configuration d'exemple, documentation
+
+            + `SHA256SUMS.txt` : empreinte SHA-256 de l'archive.
+
+            Build non signee : Windows SmartScreen peut afficher un avertissement au premier
+            lancement (« Informations complementaires » puis « Executer quand meme »).
+          draft: false
+          prerelease: true
+          files: |
+            dist-out/*.zip
+            dist-out/SHA256SUMS.txt
