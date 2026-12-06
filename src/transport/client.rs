@@ -60,7 +60,10 @@ pub struct DownloadRequest {
     pub expected_hash: String,
     /// The size of a chunk, in bytes.
     pub chunk_size: u64,
-    /// The directory where the file is written.
+    /// The file to write.
+    ///
+    /// When it is an existing directory, the file is written inside it,
+    /// under its sanitised name.
     pub destination: PathBuf,
     /// Print the progress on the standard error.
     pub progress: bool,
@@ -484,8 +487,20 @@ impl Client {
         let destination = destination.as_path();
         let started = Instant::now();
         let safe_name = crate::apq_ft::sanitize::sanitize_filename(name)?;
-        crate::util::ensure_private_dir(destination)?;
-        let target = crate::apq_ft::sanitize::resolve_in_directory(destination, &safe_name)?;
+        // The destination is the file to write, or the directory that
+        // receives it: an existing directory keeps its historical meaning,
+        // anything else names the file itself.
+        let target = if destination.is_dir() {
+            crate::util::ensure_private_dir(destination)?;
+            crate::apq_ft::sanitize::resolve_in_directory(destination, &safe_name)?
+        } else {
+            if let Some(parent) = destination.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                crate::util::ensure_private_dir(parent)?;
+            }
+            destination.to_path_buf()
+        };
 
         self.send_control(&ControlMessage::FileRequest {
             id,

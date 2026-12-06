@@ -45,7 +45,11 @@ pub enum TransferAction {
         /// Name of the file on the server.
         #[arg(short, long)]
         file: String,
-        /// Directory where the file is written.
+        /// Path of the written file, or directory that receives it.
+        ///
+        /// An existing directory (or a path that ends with a separator)
+        /// receives the file under its sanitised name; any other path is
+        /// the file itself.
         #[arg(long, default_value = ".")]
         output: PathBuf,
         /// Size of a chunk, in kibibytes.
@@ -128,6 +132,14 @@ pub fn transfer(args: TransferArgs, config: &Config, json: bool) -> Result<i32> 
                 output,
                 chunk_kib,
             } => {
+                // A destination that ends with a separator names a
+                // directory, even when it does not exist yet.
+                let output = if output.to_string_lossy().ends_with(['/', '\\']) {
+                    crate::util::ensure_private_dir(&output)?;
+                    output
+                } else {
+                    output
+                };
                 let mut client = connect(&server, config).await?;
                 let entries = list_files(&mut client, &server).await?;
                 let entry = entries
