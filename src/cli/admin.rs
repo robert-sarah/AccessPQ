@@ -174,7 +174,10 @@ pub enum ControlAction {
     },
     /// Show the Prometheus metrics.
     Metrics {
-        /// Address of the control plane.
+        /// Address of the Prometheus metrics endpoint.
+        ///
+        /// Defaults to `control.metrics_addr`, where the metrics live: the
+        /// JSON API of the control plane does not serve them.
         #[arg(long)]
         url: Option<String>,
     },
@@ -189,10 +192,21 @@ pub enum ControlAction {
 /// Talk to the control plane.
 pub fn control(args: ControlArgs, config: &Config, json: bool) -> Result<i32> {
     let url = match &args.action {
+        // The Prometheus metrics live on their own endpoint
+        // (`control.metrics_addr`): the JSON API of the control plane does
+        // not serve them.
+        ControlAction::Metrics { url: Some(value) } => value.clone(),
+        ControlAction::Metrics { url: None } => {
+            if !config.control.metrics {
+                return Err(Error::config(
+                    "the metrics endpoint is disabled: set `control.metrics = true`, or pass --url",
+                ));
+            }
+            config.control.metrics_addr.clone()
+        }
         ControlAction::Status { url }
         | ControlAction::Clients { url }
         | ControlAction::Sessions { url }
-        | ControlAction::Metrics { url }
         | ControlAction::Health { url } => {
             url.clone().unwrap_or_else(|| config.control.url.clone())
         }
