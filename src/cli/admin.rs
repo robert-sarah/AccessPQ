@@ -426,8 +426,15 @@ pub fn audit(args: AuditArgs, config: &Config, json: bool) -> Result<i32> {
 
     match args.action {
         AuditAction::Verify { .. } => {
-            let key = load_key(&key_path)?;
-            let records = crate::audit::log::verify(&trail, &key)?;
+            // The trail is verified against the key of the day and, for
+            // the records that were signed before the rotations, against
+            // the retired keys of the keyring.
+            let current = load_key(&key_path)?;
+            let mut keys = vec![current];
+            keys.extend(crate::audit::log::load_keyring(
+                &crate::audit::log::keyring_path(&key_path),
+            )?);
+            let records = crate::audit::log::verify(&trail, &keys)?;
             let result = AuditVerification {
                 records,
                 valid: records > 0,
@@ -469,6 +476,15 @@ pub fn audit(args: AuditArgs, config: &Config, json: bool) -> Result<i32> {
         AuditAction::Rotate { .. } => {
             if let Some(parent) = key_path.parent() {
                 crate::util::ensure_private_dir(parent)?;
+            }
+            // The key that signs the trail today is archived before it is
+            // replaced: the records it signed stay verifiable.
+            if key_path.exists() {
+                let retiring = crate::audit::log::load_key(&key_path)?;
+                crate::audit::log::archive_key(
+                    &crate::audit::log::keyring_path(&key_path),
+                    &retiring.verifying_key(),
+                )?;
             }
             crate::audit::log::generate_key(&key_path)?;
             println!("rotated the audit signing key ({})", key_path.display());

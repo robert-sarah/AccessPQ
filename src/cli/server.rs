@@ -548,7 +548,7 @@ fn audit_check(_config: &Config) -> Result<TestResult> {
     let key = crate::audit::log::load_key(&key_path)?;
     let log = crate::audit::log::AuditLog::open(&log_path, key)?;
     log.append("test.event", "diagnostic")?;
-    let verified = crate::audit::log::verify(&log_path, &log.verifying_key())?;
+    let verified = crate::audit::log::verify(&log_path, &[log.verifying_key()])?;
 
     let _ = std::fs::remove_dir_all(&directory);
     Ok(TestResult {

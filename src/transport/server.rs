@@ -671,12 +671,9 @@ async fn handle_frame(
         ControlMessage::FileEnd { id, .. } => {
             // The sender announces the end of an upload. The last chunks may
             // still be in flight, so the server waits for the transfer to
-            // complete before it verifies the global hash.
+            // complete before it verifies the global hash. The completion
+            // itself is recorded once, when the file is verified.
             let verified = wait_for_transfer(state, id, Duration::from_secs(30)).await;
-            state.audit(
-                "transfer.completed",
-                format!("id={id} hash_verified={verified}"),
-            );
             let reply = ControlMessage::FileEnd {
                 id,
                 hash_verified: verified,
@@ -933,11 +930,9 @@ async fn handle_uni_stream(
     };
 
     if complete {
-        let verified = verify_received_file(&state, transfer_id).await;
-        state.audit(
-            "transfer.completed",
-            format!("id={transfer_id} chunks={received} hash_verified={verified}"),
-        );
+        // The completion is recorded once, inside the verification: the
+        // last chunks of a parallel transfer arrive on several streams.
+        verify_received_file(&state, transfer_id).await;
     }
 
     Ok(())
@@ -995,10 +990,14 @@ async fn verify_received_file(state: &Arc<ServerState>, transfer_id: uuid::Uuid)
         return verified;
     }
 
-    let (path, expected) = {
+    let (path, expected, chunks) = {
         let files = state.files.lock().await;
         match files.get(&transfer_id) {
-            Some(file) => (file.final_path.clone(), file.resume.hash.clone()),
+            Some(file) => (
+                file.final_path.clone(),
+                file.resume.hash.clone(),
+                file.resume.chunk_count,
+            ),
             None => return false,
         }
     };
@@ -1017,8 +1016,16 @@ async fn verify_received_file(state: &Arc<ServerState>, transfer_id: uuid::Uuid)
         tracing::error!(%transfer_id, "the global hash does not match the offer");
     }
 
-    // The result is published before the transfer is released.
-    lock(&state.completed).insert(transfer_id, verified);
+    // The result is published before the transfer is released. The last
+    // chunks of a parallel transfer arrive on several streams: only the
+    // first completion is recorded in the audit trail.
+    let first = lock(&state.completed).insert(transfer_id, verified).is_none();
+    if first {
+        state.audit(
+            "transfer.completed",
+            format!("id={transfer_id} chunks={chunks} hash_verified={verified}"),
+        );
+    }
     if verified {
         state.files.lock().await.remove(&transfer_id);
     }

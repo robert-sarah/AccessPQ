@@ -349,7 +349,7 @@ async fn the_audit_trail_records_the_connections() {
 
     // The chain is verified.
     let key = accesspq::audit::log::load_key(&key_path).unwrap();
-    let verified = accesspq::audit::log::verify(&trail, &key.verifying_key()).unwrap();
+    let verified = accesspq::audit::log::verify(&trail, &[key.verifying_key()]).unwrap();
     assert_eq!(verified, records.len());
 }
 
