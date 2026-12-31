@@ -100,6 +100,22 @@ pub fn sanitize_filename(name: &str) -> Result<String> {
             "the file name is too long once normalised".into(),
         ));
     }
+    // A name that *contains* `..` is rejected, and not only the ones that
+    // *are* `..`.
+    //
+    // The name is a single path component, so `a..b` does not escape a
+    // directory on POSIX. But the rule of this module is that no directory
+    // structure can be reproduced from a remote name, and the property that
+    // says so is checked by `the_sanitiser_contains_every_name`, which
+    // generates arbitrary names: it found `a..¡`, which this function used
+    // to return unchanged. Windows, for its part, gives a meaning to trailing
+    // and repeated dots in several path APIs — there is no reason to keep a
+    // name that carries them.
+    if trimmed.contains("..") {
+        return Err(Error::UnsafePath(format!(
+            "the file name contains a parent directory element: {name:?}"
+        )));
+    }
 
     // Escape the Windows device names.
     let stem = trimmed
@@ -213,6 +229,27 @@ mod tests {
         assert!(sanitize_filename(".").is_err());
         assert!(sanitize_filename("a/b").is_err());
         assert!(sanitize_filename("a\\b").is_err());
+    }
+
+    #[test]
+    fn a_name_that_merely_contains_two_dots_is_rejected() {
+        // The exact input the property test found: the name is a single
+        // component, but it carries `..` inside it, and the module promises
+        // that no name it returns ever does.
+        assert!(sanitize_filename("a..¡").is_err());
+        assert!(sanitize_filename("a..b").is_err());
+        assert!(sanitize_filename("rapport..pdf").is_err());
+
+        // Leading dots are stripped before the check, so `..a` is normalised
+        // into `a` — a name that carries no dot at all.
+        assert_eq!(sanitize_filename("..a").unwrap(), "a");
+
+        // A single dot is of course perfectly normal.
+        assert_eq!(sanitize_filename("rapport.pdf").unwrap(), "rapport.pdf");
+        assert_eq!(
+            sanitize_filename("archive.tar.gz").unwrap(),
+            "archive.tar.gz"
+        );
     }
 
     #[test]

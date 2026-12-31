@@ -213,7 +213,7 @@ impl AuditLog {
                     // signed and chained, so they cannot be forged. A trail
                     // that holds *fewer* records was truncated.
                     let head_at_anchor = records
-                        .get((anchor.records as usize).checked_sub(1).unwrap_or(0))
+                        .get((anchor.records as usize).saturating_sub(1))
                         .map(|record| record.signing_bytes_hash())
                         .unwrap_or_else(|| "0".repeat(64));
                     let consistent = if anchor.records == 0 {
@@ -568,7 +568,10 @@ pub fn verify_report(
         anchored,
         expected_records,
         last_sequence: records.last().map(|record| record.sequence),
-        complete: complete && options.expect_records.is_none_or(|n| n == records.len() as u64),
+        complete: complete
+            && options
+                .expect_records
+                .is_none_or(|n| n == records.len() as u64),
     })
 }
 

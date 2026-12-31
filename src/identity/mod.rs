@@ -128,7 +128,10 @@ pub fn parse_public_identity(text: &str) -> Result<IdentityPublic> {
         ed25519,
         x25519,
         mlkem,
-        created_at: value.get("created_at").and_then(|v| v.as_u64()).unwrap_or(0),
+        created_at: value
+            .get("created_at")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
         label: None,
     };
     if let Some(identifier) = value.get("identifier").and_then(|v| v.as_str())

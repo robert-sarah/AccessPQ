@@ -208,10 +208,7 @@ impl ServerState {
     fn identity_of(&self, client_id: u64) -> (String, bool) {
         match lock(&self.clients).get(&client_id) {
             Some(client) => (client.identity.clone(), client.authenticated),
-            None => (
-                crate::transport::tls::ANONYMOUS_CLIENT.to_string(),
-                false,
-            ),
+            None => (crate::transport::tls::ANONYMOUS_CLIENT.to_string(), false),
         }
     }
 }
@@ -686,8 +683,8 @@ async fn handle_frame(
             chunk_size,
         } => {
             serve_file(
-                &id, &name, size, &hash, chunks, chunk_size, client_id, connection, outbound, state,
-                keys,
+                &id, &name, size, &hash, chunks, chunk_size, client_id, connection, outbound,
+                state, keys,
             )
             .await
         }
@@ -956,19 +953,16 @@ async fn handle_file_offer(
         // there, not even under a race.
         options.create_new(true);
     }
-    let file = options
-        .open(&final_path)
-        .await
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                Error::security(format!(
-                    "the file {safe_name} already exists in the directory of {identity}: \
+    let file = options.open(&final_path).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::security(format!(
+                "the file {safe_name} already exists in the directory of {identity}: \
                      the server refuses to overwrite it"
-                ))
-            } else {
-                Error::io(format!("cannot open {}", final_path.display()), e)
-            }
-        })?;
+            ))
+        } else {
+            Error::io(format!("cannot open {}", final_path.display()), e)
+        }
+    })?;
 
     // The sender is told which chunks are missing: a transfer that was
     // interrupted resumes, and the chunks that were already received are
@@ -1205,7 +1199,9 @@ async fn verify_received_file(state: &Arc<ServerState>, transfer_id: uuid::Uuid)
     // The result is published before the transfer is released. The last
     // chunks of a parallel transfer arrive on several streams: only the
     // first completion is recorded in the audit trail.
-    let first = lock(&state.completed).insert(transfer_id, verified).is_none();
+    let first = lock(&state.completed)
+        .insert(transfer_id, verified)
+        .is_none();
     if first {
         state.audit(
             "transfer.completed",

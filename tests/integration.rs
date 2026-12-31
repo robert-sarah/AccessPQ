@@ -488,7 +488,9 @@ async fn an_upload_never_overwrites_a_stored_file() {
     let replacement = elsewhere.join("report.txt");
     std::fs::write(&replacement, b"REPLACED BY AN ANONYMOUS PEER").unwrap();
 
-    let outcome = client.upload(&replacement, 16 * 1024, false, 1, false).await;
+    let outcome = client
+        .upload(&replacement, 16 * 1024, false, 1, false)
+        .await;
     assert!(
         outcome.is_err(),
         "the server must refuse to overwrite a stored file"

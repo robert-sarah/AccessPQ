@@ -346,10 +346,7 @@ pub fn msg(args: MsgArgs, config: &Config, json: bool) -> Result<i32> {
                 }
                 crate::cli::output(json, &entries, |entries| {
                     for entry in entries {
-                        println!(
-                            "[{}] {}: {}",
-                            entry.timestamp, entry.publisher, entry.body
-                        );
+                        println!("[{}] {}: {}", entry.timestamp, entry.publisher, entry.body);
                     }
                 });
                 Ok(0)
@@ -617,7 +614,7 @@ pub fn chat(args: ChatArgs, config: &Config, json: bool) -> Result<i32> {
                                 // carries no user message: the client
                                 // never speaks for its user, the
                                 // conversation starts silently.
-                                let (mut chat, answer) =
+                                let (chat, answer) =
                                     crate::chat::ChatSession::accept(&identity, &peer, &handshake)?;
                                 client
                                     .send_control(

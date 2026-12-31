@@ -524,7 +524,8 @@ pub fn audit(args: AuditArgs, config: &Config, json: bool) -> Result<i32> {
                     match (value.anchored, value.expected_records) {
                         (true, Some(expected)) => format!("{expected} record(s) announced"),
                         (true, None) => "present".to_string(),
-                        (false, _) => "MISSING — the length of the trail cannot be proven".to_string(),
+                        (false, _) =>
+                            "MISSING — the length of the trail cannot be proven".to_string(),
                     }
                 );
                 println!(

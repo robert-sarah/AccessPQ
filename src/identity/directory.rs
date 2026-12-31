@@ -482,8 +482,7 @@ mod tests {
         let first = Fixture::new();
         let second = Fixture::new();
         assert_ne!(
-            first.directory.authority_fingerprint,
-            second.directory.authority_fingerprint,
+            first.directory.authority_fingerprint, second.directory.authority_fingerprint,
             "two fixtures built at the same time must not share an authority"
         );
         first.directory.verify(&first.certificate).unwrap();

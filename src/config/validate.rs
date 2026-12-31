@@ -225,8 +225,7 @@ fn validate_tls(config: &Config, findings: &mut Vec<Finding>) {
     if tls.mtls {
         match &tls.ca {
             Some(_) => findings.push(Finding::ok(if tls.allow_unauthenticated_clients {
-                "Mutual TLS is enabled, but unauthenticated clients are accepted too"
-                    .to_string()
+                "Mutual TLS is enabled, but unauthenticated clients are accepted too".to_string()
             } else {
                 "Mutual TLS is enabled and client certificates are mandatory".to_string()
             })),
@@ -955,7 +954,8 @@ mod tests {
         let findings = validate(&config);
         assert!(
             findings.iter().any(|f| f.severity == Severity::Error
-                && f.message.contains("Mutual TLS is enabled but no certificate authority")),
+                && f.message
+                    .contains("Mutual TLS is enabled but no certificate authority")),
             "unexpected findings: {findings:#?}"
         );
     }
@@ -988,7 +988,8 @@ mod tests {
         assert!(
             findings
                 .iter()
-                .any(|f| f.severity == Severity::Warn && f.message.contains("Mutual TLS is disabled")),
+                .any(|f| f.severity == Severity::Warn
+                    && f.message.contains("Mutual TLS is disabled")),
             "unexpected findings: {findings:#?}"
         );
     }

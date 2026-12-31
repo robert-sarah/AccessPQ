@@ -527,8 +527,8 @@ pub fn peer_identity(connection: &quinn::Connection) -> Option<PeerIdentity> {
         .clone();
     let leaf = chain.first()?;
     let fingerprint = hex::encode(crate::crypto::sha256(leaf.as_ref()));
-    let common_name = crate::config::validate::parse_certificate(leaf.as_ref())
-        .and_then(|info| info.subject_cn);
+    let common_name =
+        crate::config::validate::parse_certificate(leaf.as_ref()).and_then(|info| info.subject_cn);
     Some(PeerIdentity {
         common_name,
         fingerprint,

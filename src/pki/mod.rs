@@ -76,9 +76,7 @@ fn validity_end(now: i64, days: i64, issuer_not_after: Option<i64>) -> Result<(i
     let end = days
         .checked_mul(86_400)
         .and_then(|span| now.checked_add(span))
-        .ok_or_else(|| {
-            Error::pki("the requested validity overflows the calendar".to_string())
-        })?;
+        .ok_or_else(|| Error::pki("the requested validity overflows the calendar".to_string()))?;
     if end > MAX_X509_SECONDS {
         return Err(Error::pki(
             "the requested validity ends after the year 9999, which X.509 cannot represent"
@@ -364,8 +362,8 @@ impl Pki {
         // certificate*, read back from the DER. Announcing a date computed
         // on the side is how the tool ended up promising a validity in the
         // year 24461 for a certificate that expired in 2036.
-        let (not_before, not_after) = declared_validity(certificate.der().as_ref())
-            .unwrap_or((now, not_after));
+        let (not_before, not_after) =
+            declared_validity(certificate.der().as_ref()).unwrap_or((now, not_after));
 
         let index = PkiIndex {
             ca: CaInfo {
