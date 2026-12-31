@@ -38,6 +38,21 @@ pub enum TransferAction {
         no_compress: bool,
     },
     /// Download a file from the server.
+    ///
+    /// Where the file lands is never guessed. Use one of the two options:
+    ///
+    /// * `--output <PATH>` — the exact path of the file to write;
+    /// * `--output-dir <DIR>` — a directory that receives the file, under
+    ///   the name it has on the server.
+    ///
+    /// When `--output` names a directory that already exists, the file is
+    /// written inside it, under its name on the server: the historical
+    /// behaviour is kept, but it is now stated. A path that does not exist
+    /// is *always* the file itself — create the directory first, or use
+    /// `--output-dir`.
+    ///
+    /// The command never overwrites an existing file unless `--overwrite`
+    /// is given.
     Download {
         /// Address of the server.
         #[arg(short, long)]
@@ -45,13 +60,18 @@ pub enum TransferAction {
         /// Name of the file on the server.
         #[arg(short, long)]
         file: String,
-        /// Path of the written file, or directory that receives it.
+        /// Path of the written file, or of an existing directory that
+        /// receives it under the name of the file on the server.
+        #[arg(long, value_name = "PATH", conflicts_with = "output_dir")]
+        output: Option<PathBuf>,
+        /// Directory that receives the file, under its name on the server.
         ///
-        /// An existing directory (or a path that ends with a separator)
-        /// receives the file under its sanitised name; any other path is
-        /// the file itself.
-        #[arg(long, default_value = ".")]
-        output: PathBuf,
+        /// The directory is created when it does not exist.
+        #[arg(long, value_name = "DIR")]
+        output_dir: Option<PathBuf>,
+        /// Overwrite the local file when it already exists.
+        #[arg(long)]
+        overwrite: bool,
         /// Size of a chunk, in kibibytes.
         #[arg(long, default_value_t = 64)]
         chunk_kib: usize,
@@ -130,16 +150,10 @@ pub fn transfer(args: TransferArgs, config: &Config, json: bool) -> Result<i32> 
                 server,
                 file,
                 output,
+                output_dir,
+                overwrite,
                 chunk_kib,
             } => {
-                // A destination that ends with a separator names a
-                // directory, even when it does not exist yet.
-                let output = if output.to_string_lossy().ends_with(['/', '\\']) {
-                    crate::util::ensure_private_dir(&output)?;
-                    output
-                } else {
-                    output
-                };
                 let mut client = connect(&server, config).await?;
                 let entries = list_files(&mut client, &server).await?;
                 let entry = entries
@@ -157,6 +171,32 @@ pub fn transfer(args: TransferArgs, config: &Config, json: bool) -> Result<i32> 
                     })?
                     .clone();
 
+                // The destination is resolved *before* a single byte is
+                // requested, and the rule is the one the help text states:
+                // there is no guess, and no surprise.
+                let destination = resolve_download_destination(
+                    output.as_deref(),
+                    output_dir.as_deref(),
+                    &entry.name,
+                )?;
+
+                // The local file is never destroyed by a download unless
+                // the user asked for it.
+                if destination.is_file() && !overwrite {
+                    return Err(Error::usage(format!(
+                        "{} already exists: pass --overwrite to replace it, or choose another \
+                         destination",
+                        destination.display()
+                    )));
+                }
+                if destination.is_dir() {
+                    return Err(Error::usage(format!(
+                        "{} is a directory: pass --output-dir to write the file inside it, or \
+                         --output with the name of the file to write",
+                        destination.display()
+                    )));
+                }
+
                 let id = uuid::Uuid::now_v7();
                 let result = client
                     .download(crate::transport::client::DownloadRequest {
@@ -165,7 +205,7 @@ pub fn transfer(args: TransferArgs, config: &Config, json: bool) -> Result<i32> 
                         expected_size: entry.size,
                         expected_hash: entry.hash.clone(),
                         chunk_size: (chunk_kib * 1024) as u64,
-                        destination: output.clone(),
+                        destination: destination.clone(),
                         progress: false,
                     })
                     .await?;
@@ -224,6 +264,56 @@ fn report(json: bool, result: &TransferResult) {
         );
         println!("path            : {}", value.path);
     });
+}
+
+/// Resolve where a downloaded file is written.
+///
+/// The rule is stated once, here, and it is the one `--help` prints:
+///
+/// 1. `--output-dir DIR` — the file is `DIR/<name on the server>`. The
+///    directory is created when it does not exist.
+/// 2. `--output PATH` where `PATH` is an existing directory — the file is
+///    `PATH/<name on the server>`.
+/// 3. `--output PATH` — the file is exactly `PATH`. The parent directory is
+///    created when it does not exist.
+/// 4. neither — the file is `./<name on the server>`.
+///
+/// A path that does not exist is *always* the file itself: the command never
+/// invents a directory from a name that was given as a file path.
+pub fn resolve_download_destination(
+    output: Option<&std::path::Path>,
+    output_dir: Option<&std::path::Path>,
+    name: &str,
+) -> Result<PathBuf> {
+    let safe_name = crate::apq_ft::sanitize::sanitize_filename(name)?;
+
+    if let Some(directory) = output_dir {
+        crate::util::ensure_private_dir(directory)?;
+        return crate::apq_ft::sanitize::resolve_in_directory(directory, &safe_name);
+    }
+
+    match output {
+        // Case 2: an existing directory receives the file.
+        Some(path) if path.is_dir() => {
+            crate::util::ensure_private_dir(path)?;
+            crate::apq_ft::sanitize::resolve_in_directory(path, &safe_name)
+        }
+        // Case 3: the path is the file itself.
+        Some(path) => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.exists()
+            {
+                crate::util::ensure_private_dir(parent)?;
+            }
+            Ok(path.to_path_buf())
+        }
+        // Case 4: the current directory.
+        None => {
+            let directory = PathBuf::from(".");
+            crate::apq_ft::sanitize::resolve_in_directory(&directory, &safe_name)
+        }
+    }
 }
 
 /// List the files held by the server.

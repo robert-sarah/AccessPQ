@@ -93,6 +93,75 @@ pub struct AuditLog {
     state: std::sync::Mutex<(u64, String)>,
 }
 
+/// The anchor of an audit trail: a signed statement of how many records the
+/// trail holds, and of the digest of its last record.
+///
+/// The hash chain of the records proves that no record was *modified* or
+/// *reordered*. It cannot, by itself, prove that records were not *removed
+/// from the end*: a trail of three lines whose chain is intact is
+/// indistinguishable from a complete trail of three lines. The anchor is
+/// what makes the difference visible — it is written after every append, in
+/// a separate file, and it states the length the trail had the last time it
+/// was written.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditAnchor {
+    /// Format version.
+    pub version: u8,
+    /// Number of records the trail held when the anchor was written.
+    pub records: u64,
+    /// Sequence number of the last record.
+    pub sequence: u64,
+    /// Digest of the signed bytes of the last record.
+    pub head: String,
+    /// Fingerprint of the key that signed the anchor.
+    #[serde(default)]
+    pub key_id: String,
+    /// Ed25519 signature over the canonical serialisation of the anchor.
+    pub signature: String,
+}
+
+impl AuditAnchor {
+    /// The bytes covered by the signature.
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        ciborium::into_writer(
+            &(
+                self.version,
+                self.records,
+                self.sequence,
+                &self.head,
+                &self.key_id,
+            ),
+            &mut buffer,
+        )
+        .expect("the audit anchor is serialisable");
+        buffer
+    }
+}
+
+/// The path of the anchor of a trail: `audit.log` → `audit.log.anchor`.
+pub fn anchor_path(log_path: &Path) -> PathBuf {
+    let mut name = log_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".anchor");
+    log_path.with_file_name(name)
+}
+
+/// Read the anchor of a trail. A trail that has none returns `None`.
+pub fn read_anchor(log_path: &Path) -> Result<Option<AuditAnchor>> {
+    let path = anchor_path(log_path);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = crate::util::read_to_string(&path)?;
+    let anchor: AuditAnchor = serde_json::from_str(&content).map_err(|e| {
+        Error::security(format!(
+            "the anchor {} of the audit trail is unreadable: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(anchor))
+}
+
 impl std::fmt::Debug for AuditLog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuditLog")
@@ -126,6 +195,62 @@ impl AuditLog {
                 *log.state.lock().unwrap_or_else(|e| e.into_inner()) =
                     (last.sequence + 1, last.signing_bytes_hash());
             }
+            // The trail that is reopened must still agree with its anchor: a
+            // trail that was shortened while the program was stopped is
+            // refused, instead of quietly continued — which would make the
+            // truncation permanent and invisible.
+            let head = records
+                .last()
+                .map(|record| record.signing_bytes_hash())
+                .unwrap_or_else(|| "0".repeat(64));
+            match read_anchor(path)? {
+                Some(anchor) => {
+                    // The anchor is a checkpoint: it states that the trail
+                    // held `records` records whose last one hashed to `head`.
+                    // A trail that holds *more* records is the normal case of
+                    // a process that was stopped between the write of a
+                    // record and the write of its anchor — the records are
+                    // signed and chained, so they cannot be forged. A trail
+                    // that holds *fewer* records was truncated.
+                    let head_at_anchor = records
+                        .get((anchor.records as usize).checked_sub(1).unwrap_or(0))
+                        .map(|record| record.signing_bytes_hash())
+                        .unwrap_or_else(|| "0".repeat(64));
+                    let consistent = if anchor.records == 0 {
+                        true
+                    } else {
+                        (records.len() as u64) >= anchor.records && head_at_anchor == anchor.head
+                    };
+                    if !consistent {
+                        return Err(Error::security(format!(
+                            "the audit trail {} does not match its anchor: it holds {} record(s) \
+                             and the anchor states {}. The trail was truncated or modified; \
+                             it is not extended.",
+                            path.display(),
+                            records.len(),
+                            anchor.records
+                        )));
+                    }
+                    // The anchor is brought up to date: the records that
+                    // were written after it are signed and chained, and the
+                    // new checkpoint covers them.
+                    if anchor.records < records.len() as u64 {
+                        log.write_anchor(records.len() as u64, &head)?;
+                    }
+                }
+                None if !records.is_empty() => {
+                    // A trail written before the anchors existed. The anchor
+                    // is created from the current state, and the event is
+                    // recorded so that the moment it happened is traceable.
+                    tracing::warn!(
+                        path = %path.display(),
+                        records = records.len(),
+                        "the audit trail had no anchor; one is created from the current state"
+                    );
+                    log.write_anchor(records.len() as u64, &head)?;
+                }
+                None => {}
+            }
         }
         Ok(log)
     }
@@ -155,7 +280,32 @@ impl AuditLog {
         // one, or the log holds an empty line between the records.
         crate::util::append_line(&self.path, &String::from_utf8_lossy(&line))?;
 
-        *state = (sequence + 1, signed.signing_bytes_hash());
+        let head = signed.signing_bytes_hash();
+        *state = (sequence + 1, head.clone());
+        // The anchor follows every record: it is what makes a removal from
+        // the end of the trail visible at the next verification.
+        self.write_anchor(sequence + 1, &head)?;
+        Ok(())
+    }
+
+    /// Write the signed anchor of the trail, atomically.
+    fn write_anchor(&self, records: u64, head: &str) -> Result<()> {
+        let key_id = key_fingerprint(&self.key.verifying_key());
+        let mut anchor = AuditAnchor {
+            version: ARTIFACT_VERSION,
+            records,
+            sequence: records.saturating_sub(1),
+            head: head.to_string(),
+            key_id,
+            signature: String::new(),
+        };
+        let signature = self.key.sign(&anchor.signing_bytes());
+        anchor.signature = hex::encode(signature.to_bytes());
+        let text = serde_json::to_string(&anchor)
+            .map_err(|e| Error::Other(format!("cannot serialise the audit anchor: {e}")))?;
+        let path = anchor_path(&self.path);
+        crate::util::atomic_write(&path, text.as_bytes())?;
+        crate::util::set_private_permissions(&path)?;
         Ok(())
     }
 
@@ -201,15 +351,71 @@ pub fn read_records(path: &Path) -> Result<Vec<AuditRecord>> {
     Ok(records)
 }
 
+/// What the verification of an audit trail established.
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifyReport {
+    /// Number of records that were verified.
+    pub records: usize,
+    /// Whether the trail carries a signed anchor.
+    pub anchored: bool,
+    /// The number of records the anchor states, when there is one.
+    pub expected_records: Option<u64>,
+    /// The sequence number of the last record.
+    pub last_sequence: Option<u64>,
+    /// Whether the completeness of the trail was established.
+    pub complete: bool,
+}
+
+/// How strict the verification of a trail is.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VerifyOptions {
+    /// Verify the chain only, and accept a trail that carries no anchor.
+    ///
+    /// Without it, a trail with no anchor is refused: the chain alone cannot
+    /// tell a complete trail from a trail whose last records were removed.
+    pub allow_unanchored: bool,
+    /// The number of records the trail must hold, when the caller knows it.
+    pub expect_records: Option<u64>,
+}
+
 /// Verify the signature and the chain of an audit log.
 ///
 /// Every record is checked against the key its `key_id` designates. The
 /// records that carry no identifier predate the key rotation: they are
 /// accepted when one of `keys` verifies them. The chain itself is checked
-/// in every case.
+/// in every case, and so are the sequence numbers: they start at zero and
+/// increase by exactly one, so a record removed from the *front* of the
+/// trail is caught too.
 ///
 /// Returns the number of records that were verified.
+///
+/// The completeness of the trail is checked against its signed anchor. See
+/// [`verify_report`] for the details, and [`VerifyOptions::allow_unanchored`]
+/// to check the chain alone.
 pub fn verify(path: &Path, keys: &[VerifyingKey]) -> Result<usize> {
+    Ok(verify_report(path, keys, VerifyOptions::default())?.records)
+}
+
+/// Verify an audit trail and report what was established.
+///
+/// Three things are checked, and each of them fails the verification with a
+/// message that says which one broke:
+///
+/// 1. **The signatures** — every record is signed by a key of the keyring.
+/// 2. **The chain and the sequence numbers** — every record carries the
+///    digest of the previous one, and the sequence numbers start at zero and
+///    never skip. Removing, reordering or editing a record breaks one of the
+///    two.
+/// 3. **The anchor** — the signed statement of how many records the trail
+///    held when it was last written. A trail that holds fewer records than
+///    its anchor was **truncated**, and it is refused. This is the only
+///    check that catches the removal of records from the *end* of the file:
+///    the chain of the remaining records stays perfectly valid.
+pub fn verify_report(
+    path: &Path,
+    keys: &[VerifyingKey],
+    options: VerifyOptions,
+) -> Result<VerifyReport> {
     if keys.is_empty() {
         return Err(Error::security(
             "no verifying key: the audit trail cannot be checked",
@@ -218,6 +424,18 @@ pub fn verify(path: &Path, keys: &[VerifyingKey]) -> Result<usize> {
     let records = read_records(path)?;
     let mut previous = "0".repeat(64);
     for (index, record) in records.iter().enumerate() {
+        // The sequence numbers are part of the chain: they start at zero
+        // and increase by one. A trail whose first records were deleted has
+        // an intact chain but a sequence that does not start at zero.
+        if record.sequence != index as u64 {
+            return Err(Error::security(format!(
+                "the audit trail is incomplete: record {} carries the sequence number {}, \
+                 so {} record(s) before it are missing",
+                index + 1,
+                record.sequence,
+                record.sequence.saturating_sub(index as u64)
+            )));
+        }
         if record.previous != previous {
             return Err(Error::security(format!(
                 "the chain is broken at record {}: the previous digest does not match",
@@ -254,7 +472,104 @@ pub fn verify(path: &Path, keys: &[VerifyingKey]) -> Result<usize> {
         }
         previous = record.signing_bytes_hash();
     }
-    Ok(records.len())
+
+    // The anchor: the signed statement of the length of the trail.
+    let head = previous;
+    let anchor = read_anchor(path)?;
+    let (anchored, expected_records, complete) = match &anchor {
+        Some(anchor) => {
+            // The anchor is signed like the records: an anchor that anybody
+            // could rewrite would prove nothing.
+            let signature_bytes = hex::decode(&anchor.signature)
+                .map_err(|_| Error::security("the signature of the audit anchor is malformed"))?;
+            let signature = Signature::from_slice(&signature_bytes)
+                .map_err(|_| Error::security("the signature of the audit anchor is malformed"))?;
+            let candidates: Vec<&VerifyingKey> = if anchor.key_id.is_empty() {
+                keys.iter().collect()
+            } else {
+                keys.iter()
+                    .filter(|key| key_fingerprint(key) == anchor.key_id)
+                    .collect()
+            };
+            if candidates.is_empty()
+                || !candidates
+                    .iter()
+                    .any(|key| key.verify(&anchor.signing_bytes(), &signature).is_ok())
+            {
+                return Err(Error::security(
+                    "the signature of the audit anchor is invalid: the trail was truncated or \
+                     replaced, and its anchor with it",
+                ));
+            }
+            if (records.len() as u64) < anchor.records {
+                return Err(Error::security(format!(
+                    "the audit trail was TRUNCATED: it holds {} record(s) but its anchor \
+                     states {}. {} record(s) were removed from the end of the trail.",
+                    records.len(),
+                    anchor.records,
+                    anchor.records - records.len() as u64
+                )));
+            }
+            // The anchor is a checkpoint, and not an equality: a process that
+            // was stopped between the write of a record and the write of its
+            // anchor leaves a trail that is *longer* than its anchor. Those
+            // extra records are signed and chained, so they cannot have been
+            // forged — but the record the anchor signed must still be there,
+            // at the very place it was.
+            if anchor.records > 0 {
+                let checkpoint = records
+                    .get(anchor.records as usize - 1)
+                    .map(|record| record.signing_bytes_hash())
+                    .unwrap_or_default();
+                if checkpoint != anchor.head {
+                    return Err(Error::security(format!(
+                        "the audit trail was rewritten: record {} is not the one its anchor \
+                         signed",
+                        anchor.records
+                    )));
+                }
+            }
+            if anchor.head != head && (records.len() as u64) == anchor.records {
+                return Err(Error::security(
+                    "the last record of the audit trail is not the one its anchor signed: the \
+                     trail was rewritten",
+                ));
+            }
+            (true, Some(anchor.records), true)
+        }
+        None => {
+            if !options.allow_unanchored {
+                return Err(Error::security(format!(
+                    "the audit trail carries no anchor ({} not found): the chain of {} record(s) \
+                     is valid, but nothing proves that records were not removed from the end of \
+                     the trail. Verify it with --allow-unanchored to check the chain only.",
+                    anchor_path(path).display(),
+                    records.len()
+                )));
+            }
+            (false, None, false)
+        }
+    };
+
+    // The caller may know how many records the trail must hold — a number
+    // published elsewhere, in a monitoring system for example.
+    if let Some(expected) = options.expect_records
+        && records.len() as u64 != expected
+    {
+        return Err(Error::security(format!(
+            "the audit trail holds {} record(s) but {expected} were expected: it was truncated \
+             or extended",
+            records.len()
+        )));
+    }
+
+    Ok(VerifyReport {
+        records: records.len(),
+        anchored,
+        expected_records,
+        last_sequence: records.last().map(|record| record.sequence),
+        complete: complete && options.expect_records.is_none_or(|n| n == records.len() as u64),
+    })
 }
 
 /// The fingerprint of a verifying key, the one `keygen audit` shows.
@@ -493,7 +808,23 @@ mod tests {
         let line = serde_json::to_vec(&signed).unwrap();
         crate::util::append_line(&path, &String::from_utf8_lossy(&line)).unwrap();
 
-        assert_eq!(verify(&path, &[key.verifying_key()]).unwrap(), 1);
+        // A trail written by an older version carries no anchor: the chain is
+        // still checked, but the caller has to say that the chain alone is
+        // what it wants — the length of the trail cannot be established
+        // without an anchor.
+        assert!(
+            verify(&path, &[key.verifying_key()]).is_err(),
+            "a trail without an anchor must not be declared valid by default"
+        );
+
+        let options = VerifyOptions {
+            allow_unanchored: true,
+            expect_records: None,
+        };
+        let report = verify_report(&path, &[key.verifying_key()], options).unwrap();
+        assert_eq!(report.records, 1);
+        assert!(!report.anchored);
+        assert!(!report.complete);
     }
 
     #[test]

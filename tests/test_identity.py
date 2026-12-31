@@ -560,13 +560,17 @@ def test_the_node_authenticates_against_a_secured_control_plane(
 
 
 def test_the_relay_only_ever_forwards_opaque_blobs(
-    binary: Binary, home: Path, server: Deployment, tmp_path: Path
+    binary: Binary, home: Path, server: Deployment, tmp_path: Path, needs_tcpdump
 ):
     """The relay never sees the clear text of a conversation.
 
     The frames of APQ-MP are encrypted with the AEAD of the session: the
     relay stores and forwards an opaque blob. The capture of the traffic
     confirms it on the wire.
+
+    The test needs `tcpdump` and the right to capture on the loopback. When
+    either is missing it is skipped, with the reason: it used to fail with a
+    `FileNotFoundError`, which reads like a bug of the relay.
     """
     import subprocess as sp
 

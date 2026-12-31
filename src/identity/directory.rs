@@ -365,44 +365,72 @@ mod tests {
     use super::*;
     use crate::identity::Identity;
 
+    /// A directory of its own for every fixture.
+    ///
+    /// The tests used to name their directory after the clock
+    /// (`accesspq-directory-test-<milliseconds>`): two tests that started in
+    /// the same millisecond — which is exactly what `cargo test` does, since
+    /// it runs them in parallel — shared the same directory, initialised the
+    /// same authority at the same time, and one of them removed the
+    /// directory the other one was using. The failures were random, and they
+    /// disappeared with `--test-threads=1`.
+    ///
+    /// `tempfile::tempdir()` gives a unique directory, and removes it when
+    /// the value is dropped: every test is now independent of the others,
+    /// whatever the number of threads.
+    struct Fixture {
+        directory: OrganizationDirectory,
+        certificate: String,
+        // Kept alive for the whole test: dropping it deletes the directory.
+        _root: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().expect("a temporary directory");
+            let pki = crate::pki::Pki::open(root.path()).unwrap();
+            pki.init("Test Authority", crate::pki::KeyType::Ed25519)
+                .unwrap();
+
+            let alice = Identity::generate("alice").unwrap();
+            let bob = Identity::generate("bob").unwrap();
+
+            let mut directory = OrganizationDirectory::new(
+                "Test Organisation",
+                "Test Authority",
+                &hex::encode(crate::crypto::sha256(&pki.ca_der().unwrap())),
+                vec![
+                    DirectoryEntry {
+                        name: "alice".to_string(),
+                        fingerprint: alice.public.fingerprint(),
+                        identifier: alice.public.identifier(),
+                        public: alice.public.clone(),
+                        bound_at: 1,
+                    },
+                    DirectoryEntry {
+                        name: "bob".to_string(),
+                        fingerprint: bob.public.fingerprint(),
+                        identifier: bob.public.identifier(),
+                        public: bob.public.clone(),
+                        bound_at: 2,
+                    },
+                ],
+            );
+
+            let key = pki.ca_signing_key().unwrap();
+            directory.sign(&key).unwrap();
+            Fixture {
+                directory,
+                certificate: pki.ca_certificate().unwrap(),
+                _root: root,
+            }
+        }
+    }
+
     /// Build a signed directory and its authority certificate.
     fn fixture() -> (OrganizationDirectory, String) {
-        let root = std::env::temp_dir().join(format!(
-            "accesspq-directory-test-{}",
-            crate::util::now_millis()
-        ));
-        let pki = crate::pki::Pki::open(&root).unwrap();
-        pki.init("Test Authority", crate::pki::KeyType::Ed25519)
-            .unwrap();
-
-        let alice = Identity::generate("alice").unwrap();
-        let bob = Identity::generate("bob").unwrap();
-
-        let mut directory = OrganizationDirectory::new(
-            "Test Organisation",
-            "Test Authority",
-            &hex::encode(crate::crypto::sha256(&pki.ca_der().unwrap())),
-            vec![
-                DirectoryEntry {
-                    name: "alice".to_string(),
-                    fingerprint: alice.public.fingerprint(),
-                    identifier: alice.public.identifier(),
-                    public: alice.public.clone(),
-                    bound_at: 1,
-                },
-                DirectoryEntry {
-                    name: "bob".to_string(),
-                    fingerprint: bob.public.fingerprint(),
-                    identifier: bob.public.identifier(),
-                    public: bob.public.clone(),
-                    bound_at: 2,
-                },
-            ],
-        );
-
-        let key = pki.ca_signing_key().unwrap();
-        directory.sign(&key).unwrap();
-        (directory, pki.ca_certificate().unwrap())
+        let fixture = Fixture::new();
+        (fixture.directory, fixture.certificate)
     }
 
     #[test]
@@ -420,18 +448,22 @@ mod tests {
 
     #[test]
     fn another_authority_is_rejected() {
-        let (directory, _certificate) = fixture();
+        let fixture = Fixture::new();
 
-        let other = std::env::temp_dir().join(format!(
-            "accesspq-directory-test-other-{}",
-            crate::util::now_millis()
-        ));
-        let _ = std::fs::remove_dir_all(&other);
-        let pki = crate::pki::Pki::open(&other).unwrap();
+        // A second authority, in a directory of its own: it never shares a
+        // path with the fixture, nor with another test running at the same
+        // time.
+        let other = tempfile::tempdir().expect("a temporary directory");
+        let pki = crate::pki::Pki::open(other.path()).unwrap();
         pki.init("Other Authority", crate::pki::KeyType::Ed25519)
             .unwrap();
 
-        assert!(directory.verify(&pki.ca_certificate().unwrap()).is_err());
+        assert!(
+            fixture
+                .directory
+                .verify(&pki.ca_certificate().unwrap())
+                .is_err()
+        );
     }
 
     #[test]
@@ -440,5 +472,21 @@ mod tests {
         let entry = directory.lookup("alice").expect("the name is resolved");
         assert_eq!(entry.public.name, "alice");
         assert!(directory.lookup("nobody").is_none());
+    }
+
+    /// The fixtures of the tests never collide, whatever the number of
+    /// threads: two fixtures built at the same instant live in two different
+    /// directories.
+    #[test]
+    fn two_fixtures_never_share_a_directory() {
+        let first = Fixture::new();
+        let second = Fixture::new();
+        assert_ne!(
+            first.directory.authority_fingerprint,
+            second.directory.authority_fingerprint,
+            "two fixtures built at the same time must not share an authority"
+        );
+        first.directory.verify(&first.certificate).unwrap();
+        second.directory.verify(&second.certificate).unwrap();
     }
 }

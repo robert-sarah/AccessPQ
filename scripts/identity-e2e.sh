@@ -1,10 +1,19 @@
 #!/usr/bin/env bash
 # Live test of the identity model: the names, the collisions and the
 # directories of the organisations.
+#
+# The binary is found automatically (see scripts/lib.sh); set BIN to use a
+# particular one.
 set -euo pipefail
 
-BIN=${BIN:-/opt/at/release/accesspq}
-HOME_DIR=${HOME_DIR:-/workspace/.tmp/identity-e2e}
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=scripts/lib.sh
+. "$ROOT/scripts/lib.sh"
+
+BIN=$(accesspq_binary)
+HOME_DIR=$(accesspq_work_dir identity-e2e)
+
+echo "== binary: $BIN"
 
 rm -rf "$HOME_DIR"
 mkdir -p "$HOME_DIR"

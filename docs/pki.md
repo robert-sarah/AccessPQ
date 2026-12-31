@@ -43,7 +43,13 @@ The authority certificate:
 
 * is a CA, with the `basicConstraints` extension set to `CA:TRUE`;
 * carries the `keyCertSign`, `cRLSign` and `digitalSignature` key usages;
-* is valid for ten years.
+* is valid for ten years, and `accesspq pki issue` never issues a certificate
+  that outlives the authority — the validity is shortened, and the command
+  says so;
+* announces the validity that is **written in the certificate**, read back
+  from the DER file, and never a date computed on the side. A validity of
+  more than a hundred years is refused: `pki issue --days 8200000` answers
+  "a certificate cannot be valid for 8200000 days: the maximum is 36525 days".
 
 The private key is written with the permissions `0600`, and the directory
 with `0700`.
@@ -116,14 +122,100 @@ handshake: the validation is never delegated to AccessPQ.
 
 ## 7. The mutual TLS
 
+**Mutual TLS is enabled by default.** A node that accepts files must know who
+sent them, so the server asks every client for a certificate, and refuses the
+connection when it does not get one that the authority signed.
+
 ```toml
 [tls]
-mtls = true
+mtls = true                              # the default
 ca = "~/.accesspq/pki/ca.crt"
+allow_unauthenticated_clients = false    # the default
 ```
 
 With `mtls` enabled, the server **MUST** receive a certificate that is
-signed by the authority, and it refuses the connection otherwise.
+signed by the authority, and it refuses the connection otherwise — during the
+handshake, and again when it opens the session.
+
+### 7.1 The client certificate
+
+The client presents a certificate of its own. It is configured on the node
+that *connects*:
+
+```toml
+[tls]
+client_cert = "~/.accesspq/pki/certs/laptop.crt"
+client_key  = "~/.accesspq/pki/certs/laptop.key"
+```
+
+The certificate must carry the `clientAuth` extended key usage:
+
+```bash
+accesspq pki issue laptop --usage client --days 365
+```
+
+`--usage both`, the default, suits a device that serves and connects.
+
+### 7.2 What the refusal looks like
+
+A client without a certificate is refused, and — this is the part that used
+to be wrong — **it is told so**. TLS 1.3 lets a client consider the
+handshake complete as soon as it has sent its own `Finished`, so a client
+whose certificate the server then rejects believes it is connected. AccessPQ
+therefore opens the session with a `welcome` message from the server: the
+client waits for it, and reports a failure when it does not come.
+
+```console
+$ accesspq connect --server 127.0.0.1:4433
+accesspq: security violation: the server closed the connection before accepting
+the session: check that it accepts your certificate (mutual TLS is on by default)
+```
+
+### 7.3 Turning it off
+
+```toml
+[tls]
+mtls = false
+```
+
+The server then accepts any peer that reaches the listener. `accesspq config
+validate` reports it as a warning, in these words:
+
+> Mutual TLS is disabled: the clients are not authenticated — set `tls.mtls =
+> true` and configure `tls.ca`; without it any peer that reaches the listener
+> can deposit and read files.
+
+Accepting unauthenticated clients while keeping `mtls = true` is a separate
+switch, and it is reported too:
+
+```toml
+[tls]
+allow_unauthenticated_clients = true
+```
+
+Such a client has no identity, so its files cannot be isolated from the files
+of the others: it is confined to a directory named `anonymous`.
+
+### 7.4 The isolation of the files
+
+Every authenticated client has a directory of its own under `server.file_dir`,
+named after the common name of its certificate:
+
+```
+incoming/
+├── laptop/report.txt
+└── phone/report.txt
+```
+
+Two clients that send a file with the same name therefore never meet on the
+same path, and a client neither reads nor overwrites the files of another
+one. It is the default (`server.isolate_clients = true`), and the listing and
+the download are scoped the same way.
+
+An upload never replaces a file that is already stored
+(`server.refuse_overwrite = true`). The two exceptions are the resumption of
+the same transfer, and the restart of a transfer that was interrupted — both
+concern the very file the transfer itself created.
 
 ---
 

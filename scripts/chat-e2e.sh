@@ -3,12 +3,21 @@
 #
 # Two identities exchange a message through the relay. The relay only ever
 # sees an opaque payload.
+#
+# The binary is found automatically (see scripts/lib.sh); set BIN to use a
+# particular one.
 set -euo pipefail
 
-BIN=${BIN:-/opt/at/release/accesspq}
-HOME_DIR=${HOME_DIR:-/workspace/.tmp/chat-e2e}
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=scripts/lib.sh
+. "$ROOT/scripts/lib.sh"
+
+BIN=$(accesspq_binary)
+HOME_DIR=$(accesspq_work_dir chat-e2e)
 PORT=${PORT:-9443}
 ADDR="127.0.0.1:${PORT}"
+
+echo "== binary: $BIN"
 
 rm -rf "$HOME_DIR"
 mkdir -p "$HOME_DIR"
@@ -17,9 +26,12 @@ export HOME="$HOME_DIR"
 PKI="$HOME_DIR/.accesspq/pki"
 CFG="$HOME_DIR/accesspq.toml"
 
-echo "== authority and server certificate"
+echo "== authority, server certificate and client certificate"
 "$BIN" pki init "AccessPQ Chat Test CA" --root "$PKI" >/dev/null
 "$BIN" pki issue server.test --days 30 --san server.test --san localhost --san 127.0.0.1 --root "$PKI" >/dev/null
+# The server authenticates its clients by default: the two peers present a
+# certificate that the same authority signed.
+"$BIN" pki issue peer.test --days 30 --usage client --root "$PKI" >/dev/null
 
 cat > "$CFG" <<EOF
 [server]
@@ -30,12 +42,20 @@ file_dir = "${HOME_DIR}/files"
 cert = "${PKI}/certs/server.test.crt"
 key = "${PKI}/certs/server.test.key"
 ca = "${PKI}/ca.crt"
+# Mutual TLS is on by default: the clients must present a certificate.
+mtls = true
 require_pq = true
 alpn = "accesspq/1"
+# The certificate this node presents when it connects, as a client.
+client_cert = "${PKI}/certs/peer.test.crt"
+client_key = "${PKI}/certs/peer.test.key"
 
 [client]
 ca = "${PKI}/ca.crt"
 sni = "server.test"
+
+[control]
+metrics = false
 
 [audit]
 enabled = false

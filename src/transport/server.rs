@@ -61,6 +61,10 @@ pub struct ServerSettings {
     pub gso_gro: bool,
     /// Act as a blind relay: message bodies are never stored.
     pub e2ee_relay: bool,
+    /// Keep the files of every client in a directory of its own.
+    pub isolate_clients: bool,
+    /// Refuse to overwrite a file that already exists.
+    pub refuse_overwrite: bool,
     /// Application layer AEAD.
     pub aead: AeadAlgorithm,
     /// Maximum number of history entries kept.
@@ -85,6 +89,8 @@ impl Default for ServerSettings {
             e2ee_relay: false,
             aead: AeadAlgorithm::detect(),
             history_limit: 1000,
+            isolate_clients: true,
+            refuse_overwrite: true,
         }
     }
 }
@@ -96,6 +102,13 @@ struct Client {
     /// sequence numbers.
     outbound: Outbound,
     topics: Mutex<HashSet<String>>,
+    /// The identity of the peer, taken from the certificate it presented
+    /// during the handshake — never from what it claims in a message. It
+    /// names the directory that holds its files.
+    identity: String,
+    /// Whether the peer was authenticated by a certificate of the
+    /// authority.
+    authenticated: bool,
 }
 
 /// The outbound queue of a connection: the frames, and their sequence
@@ -167,6 +180,38 @@ impl ServerState {
     fn audit(&self, event: &str, detail: impl AsRef<str>) {
         if let Some(sink) = &self.audit {
             sink.record(event, detail.as_ref());
+        }
+    }
+
+    /// The directory that holds the files of a client.
+    ///
+    /// When the clients are isolated — the default — every authenticated
+    /// client gets a directory of its own under `file_dir`, named after the
+    /// common name of its certificate. Two clients that send a file with the
+    /// same name therefore never meet on the same path, and a client can
+    /// neither read nor overwrite the files of another one.
+    fn directory_of(&self, identity: &str) -> PathBuf {
+        if !self.settings.isolate_clients {
+            return self.settings.file_dir.clone();
+        }
+        let name = crate::apq_ft::sanitize::sanitize_filename(identity)
+            .unwrap_or_else(|_| crate::transport::tls::ANONYMOUS_CLIENT.to_string());
+        let name = if name.is_empty() {
+            crate::transport::tls::ANONYMOUS_CLIENT.to_string()
+        } else {
+            name
+        };
+        self.settings.file_dir.join(name)
+    }
+
+    /// The identity attached to a connection.
+    fn identity_of(&self, client_id: u64) -> (String, bool) {
+        match lock(&self.clients).get(&client_id) {
+            Some(client) => (client.identity.clone(), client.authenticated),
+            None => (
+                crate::transport::tls::ANONYMOUS_CLIENT.to_string(),
+                false,
+            ),
         }
     }
 }
@@ -303,7 +348,19 @@ async fn handle_connection(connection: Connection, state: Arc<ServerState>) -> R
     state.connections.fetch_add(1, Ordering::Relaxed);
 
     let peer = connection.remote_address();
-    tracing::info!(%peer, "connection established");
+
+    // The identity of the peer comes from the certificate it presented, and
+    // from nowhere else. When mutual TLS is mandatory the handshake cannot
+    // succeed without a certificate that the authority signed, so the
+    // identity is known before the first byte of application data. A peer
+    // that presents no certificate — only possible when the operator allowed
+    // it explicitly — is confined to a directory of its own.
+    let peer_identity = crate::transport::tls::peer_identity(&connection);
+    let (identity, authenticated) = match &peer_identity {
+        Some(peer) => (peer.directory_name(), true),
+        None => (crate::transport::tls::ANONYMOUS_CLIENT.to_string(), false),
+    };
+    tracing::info!(%peer, client = %identity, authenticated, "connection established");
 
     // The identifier of the connection, allocated before the audit: the
     // record and the state share the same identifier.
@@ -322,8 +379,17 @@ async fn handle_connection(connection: Connection, state: Arc<ServerState>) -> R
     let groups = crate::transport::tls::offered_kx_groups(state.settings.tls.require_pq).join(",");
     state.audit(
         "connection.accepted",
-        format!("peer={peer} id={id} kx={groups}"),
+        format!("peer={peer} id={id} client={identity} authenticated={authenticated} kx={groups}"),
     );
+    if !authenticated {
+        state.audit(
+            "connection.anonymous",
+            format!(
+                "peer={peer} id={id}: the peer presented no certificate; its files are kept in {}",
+                crate::transport::tls::ANONYMOUS_CLIENT
+            ),
+        );
+    }
 
     // The client opens the control stream first: the server *accepts* it
     // rather than opening its own, otherwise both sides would write on two
@@ -340,6 +406,31 @@ async fn handle_connection(connection: Connection, state: Arc<ServerState>) -> R
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(256);
     let outbound = Outbound::new(outbound_tx.clone(), keys.clone());
 
+    // The server states that it accepts the session, and says which identity
+    // it read in the certificate of the client.
+    //
+    // This is not a courtesy: in TLS 1.3 a client considers the handshake
+    // complete as soon as it has sent its own `Finished`, *before* the server
+    // has looked at the client certificate. A client without a certificate —
+    // or with one the authority did not sign — therefore believes it is
+    // connected while the server is closing the connection. The welcome is
+    // the only message that proves the server accepted the session, and the
+    // client waits for it before reporting a connection.
+    let welcome = ControlMessage::Welcome {
+        version: crate::constants::PROTOCOL_NAME.to_string(),
+        client: if authenticated {
+            Some(identity.clone())
+        } else {
+            None
+        },
+        authenticated,
+    };
+    outbound.send_control(&welcome).await?;
+    state.audit(
+        "session.accepted",
+        format!("id={id} client={identity} authenticated={authenticated}"),
+    );
+
     // The window of the sequence numbers that the client sends: a frame
     // that was already received is a replay and is refused.
     let mut highest_seq: u32 = 0;
@@ -349,6 +440,8 @@ async fn handle_connection(connection: Connection, state: Arc<ServerState>) -> R
             id,
             outbound: outbound.clone(),
             topics: Mutex::new(HashSet::new()),
+            identity: identity.clone(),
+            authenticated,
         },
     );
 
@@ -574,10 +667,16 @@ async fn handle_frame(
             send_server(outbound, &ServerMessage::Stats(stats)).await
         }
         ControlMessage::FileList => {
-            let files = list_files(&state.settings.file_dir)?;
+            // A client only ever sees its own files: the listing is scoped
+            // to the directory of its identity.
+            let (identity, _) = state.identity_of(client_id);
+            let directory = state.directory_of(&identity);
+            let files = list_files(&directory)?;
             send_server(outbound, &ServerMessage::Files(files)).await
         }
-        ControlMessage::FileOffer { offer } => handle_file_offer(offer, outbound, state).await,
+        ControlMessage::FileOffer { offer } => {
+            handle_file_offer(offer, client_id, outbound, state).await
+        }
         ControlMessage::FileRequest {
             id,
             name,
@@ -587,7 +686,8 @@ async fn handle_frame(
             chunk_size,
         } => {
             serve_file(
-                &id, &name, size, &hash, chunks, chunk_size, connection, outbound, state, keys,
+                &id, &name, size, &hash, chunks, chunk_size, client_id, connection, outbound, state,
+                keys,
             )
             .await
         }
@@ -739,55 +839,136 @@ async fn broadcast(
 /// Start the reception of a file.
 async fn handle_file_offer(
     offer: FileOffer,
+    client_id: u64,
     outbound: &Outbound,
     state: &Arc<ServerState>,
 ) -> Result<()> {
     offer.validate(state.settings.max_file_size, state.settings.max_chunks)?;
 
+    let (identity, authenticated) = state.identity_of(client_id);
+    let directory = state.directory_of(&identity);
+    crate::util::ensure_private_dir(&directory)?;
+
     let safe_name = crate::apq_ft::sanitize::sanitize_filename(&offer.name)?;
-    let final_path =
-        crate::apq_ft::sanitize::resolve_in_directory(&state.settings.file_dir, &safe_name)?;
+    let final_path = crate::apq_ft::sanitize::resolve_in_directory(&directory, &safe_name)?;
     let resume_path = ResumeState::path_for(&state.settings.resume_dir, offer.id);
 
     // The state of the resume is only reused when it describes the very
     // file of the offer: a stale state would write the chunks at the
     // wrong offsets, and corrupt the file.
+    let mut leftover = false;
     let resume = match ResumeState::load(&resume_path) {
-        Ok(resume) if resume.matches(offer.size, &offer.hash, offer.chunks, offer.chunk_size) => {
-            resume
+        // A resume state that is already complete describes a transfer that
+        // finished: the same file sent again is a *new* upload, not the
+        // continuation of the old one, and it must not silently land on top
+        // of the stored file.
+        Ok(resume)
+            if resume.matches(offer.size, &offer.hash, offer.chunks, offer.chunk_size)
+                && !resume.is_complete() =>
+        {
+            Some(resume)
         }
-        Ok(_) => {
+        Ok(resume) if resume.is_complete() => {
+            // The transfer finished before: forget its state so that a later
+            // upload of another file under the same name is judged on its
+            // own.
+            let _ = std::fs::remove_file(&resume_path);
+            None
+        }
+        Ok(stale) => {
+            // The state exists but does not describe this file any more: it
+            // was tampered with, or the file changed between two attempts.
+            // The transfer restarts from scratch — and the partial file it
+            // left behind is its own, not the file of somebody else.
+            leftover = !stale.is_complete();
             state.audit(
                 "transfer.restarted",
-                format!("id={} the state of the resume was stale", offer.id),
+                format!(
+                    "id={} client={identity} the state of the resume was stale",
+                    offer.id
+                ),
             );
-            ResumeState::new(
-                offer.id,
-                safe_name.clone(),
-                offer.size,
-                offer.hash.clone(),
-                offer.chunks,
-                offer.chunk_size,
-            )
+            None
         }
-        Err(_) => ResumeState::new(
+        Err(_) => None,
+    };
+    let resuming = resume.is_some();
+
+    // An upload never destroys a file that is already stored.
+    //
+    // Two writes may land on an existing path, and only two:
+    //
+    // * the resumption of the *same* transfer — the offer carries the
+    //   identifier, the size and the global hash, and all three match;
+    // * the restart of a transfer that was interrupted — the state of the
+    //   resume exists for this very identifier and is incomplete, so the
+    //   file on disk is the partial file this same transfer left behind.
+    //
+    // Anything else that would truncate or replace an existing file is
+    // refused, and the peer is told why. The check and the creation of the
+    // file are one operation, so two uploads racing for the same name cannot
+    // both win.
+    if !resuming && !leftover && state.settings.refuse_overwrite && final_path.exists() {
+        let reason = format!(
+            "the file {safe_name} already exists in the directory of {identity}: the server \
+             refuses to overwrite it. Rename the file, remove the stored one, or send it under \
+             another name"
+        );
+        state.audit(
+            "transfer.refused",
+            format!(
+                "id={} client={identity} authenticated={authenticated} name={safe_name} \
+                 reason=already_exists path={}",
+                offer.id,
+                final_path.display()
+            ),
+        );
+        // The sender is told immediately, instead of waiting for a
+        // notification that would never come.
+        let accept = FileAccept::rejected(offer.id, reason);
+        return send_control(outbound, &ControlMessage::FileAccept { accept }).await;
+    }
+
+    let resume = resume.unwrap_or_else(|| {
+        ResumeState::new(
             offer.id,
             safe_name.clone(),
             offer.size,
             offer.hash.clone(),
             offer.chunks,
             offer.chunk_size,
-        ),
-    };
+        )
+    });
 
-    let file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .read(true)
-        .truncate(false)
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).read(true);
+    if resuming {
+        // The file of a resumed transfer is reopened where it stopped.
+        options.create(true).truncate(false);
+    } else if leftover || !state.settings.refuse_overwrite {
+        // A transfer that restarts from scratch on top of the partial file it
+        // left behind truncates it: the bytes of the old attempt must not
+        // survive past the end of the new one.
+        options.create(true).truncate(true);
+    } else {
+        // `create_new` fails when the path appeared between the check and
+        // this line: no upload can ever truncate a file that is already
+        // there, not even under a race.
+        options.create_new(true);
+    }
+    let file = options
         .open(&final_path)
         .await
-        .map_err(|e| Error::io(format!("cannot open {}", final_path.display()), e))?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::security(format!(
+                    "the file {safe_name} already exists in the directory of {identity}: \
+                     the server refuses to overwrite it"
+                ))
+            } else {
+                Error::io(format!("cannot open {}", final_path.display()), e)
+            }
+        })?;
 
     // The sender is told which chunks are missing: a transfer that was
     // interrupted resumes, and the chunks that were already received are
@@ -800,7 +981,7 @@ async fn handle_file_offer(
             offer.id,
             ReceivingFile {
                 transfer_id: offer.id,
-                final_path,
+                final_path: final_path.clone(),
                 resume,
                 file,
             },
@@ -809,7 +990,12 @@ async fn handle_file_offer(
 
     state.audit(
         "transfer.accepted",
-        format!("id={} name={safe_name} size={}", offer.id, offer.size),
+        format!(
+            "id={} client={identity} authenticated={authenticated} name={safe_name} size={} path={}",
+            offer.id,
+            offer.size,
+            final_path.display()
+        ),
     );
 
     let accept = FileAccept::accepted_with_missing(offer.id, missing.clone());
@@ -1077,17 +1263,24 @@ async fn serve_file(
     hash: &str,
     chunks: u64,
     chunk_size: u64,
+    client_id: u64,
     connection: &Connection,
     outbound: &Outbound,
     state: &Arc<ServerState>,
     keys: &SessionKeys,
 ) -> Result<()> {
+    // A client reads the files of its own directory, and only those: the
+    // isolation is symmetric, it holds for the upload and for the download.
+    let (identity, _) = state.identity_of(client_id);
+    let directory = state.directory_of(&identity);
     let safe_name = crate::apq_ft::sanitize::sanitize_filename(name)?;
-    let path = crate::apq_ft::sanitize::resolve_in_directory(&state.settings.file_dir, &safe_name)?;
+    let path = crate::apq_ft::sanitize::resolve_in_directory(&directory, &safe_name)?;
     if !path.exists() {
         let reply = ControlMessage::Error {
             code: "not_found".into(),
-            message: format!("the file {safe_name} is not available"),
+            message: format!(
+                "the file {safe_name} is not available in the directory of {identity}"
+            ),
         };
         send_control(outbound, &reply).await?;
         return Ok(());

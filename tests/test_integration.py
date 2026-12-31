@@ -71,7 +71,7 @@ def test_a_file_is_uploaded_and_verified(binary, server: Deployment, payload: Pa
 
     # The file is written by the server, in the background: the test waits
     # for it, because the answer of the receiver comes before the flush.
-    received = server.incoming / payload.name
+    received = server.client_incoming / payload.name
     deadline = time.time() + 20
     while time.time() < deadline and not received.exists():
         time.sleep(0.05)
@@ -80,12 +80,48 @@ def test_a_file_is_uploaded_and_verified(binary, server: Deployment, payload: Pa
 
 
 def test_a_file_is_downloaded_and_verified(binary, server: Deployment, payload: Path):
-    """A file stored on the server is downloaded, and its hash is checked."""
+    """A file stored on the server is downloaded, and its hash is checked.
+
+    `--output-dir` names a *directory*: the file lands inside it, under the
+    name it has on the server.
+    """
     import shutil
 
-    shutil.copy(payload, server.incoming / payload.name)
+    server.client_incoming.mkdir(parents=True, exist_ok=True)
+    shutil.copy(payload, server.client_incoming / payload.name)
 
     destination = server.root / "downloaded"
+    result = binary.run(
+        "transfer",
+        "download",
+        "--server",
+        server.address,
+        "--file",
+        payload.name,
+        "--output-dir",
+        str(destination),
+        config=server.config,
+        home=server.home,
+    )
+    assert result.ok, result.stderr
+    assert "verified" in result.stdout
+    # The directory did not exist: `--output-dir` creates it.
+    assert destination.is_dir()
+    assert (destination / payload.name).read_bytes() == payload.read_bytes()
+
+
+def test_the_download_output_is_the_file_itself(binary, server: Deployment, payload: Path):
+    """`--output` names the file to write, and nothing else.
+
+    A path that does not exist is the file itself — the command never turns a
+    file name into a directory behind the back of the user.
+    """
+    import shutil
+
+    server.client_incoming.mkdir(parents=True, exist_ok=True)
+    shutil.copy(payload, server.client_incoming / payload.name)
+
+    destination = server.root / "renamed.bin"
     result = binary.run(
         "transfer",
         "download",
@@ -99,8 +135,54 @@ def test_a_file_is_downloaded_and_verified(binary, server: Deployment, payload: 
         home=server.home,
     )
     assert result.ok, result.stderr
-    assert "verified" in result.stdout
-    assert (destination / payload.name).read_bytes() == payload.read_bytes()
+    assert destination.is_file(), "--output must name the file itself"
+    assert destination.read_bytes() == payload.read_bytes()
+
+
+def test_the_download_refuses_to_overwrite_a_local_file(
+    binary, server: Deployment, payload: Path
+):
+    """A download never destroys a file that is already there."""
+    import shutil
+
+    server.client_incoming.mkdir(parents=True, exist_ok=True)
+    shutil.copy(payload, server.client_incoming / payload.name)
+
+    destination = server.root / "already-there.bin"
+    destination.write_bytes(b"do not touch me")
+
+    result = binary.run(
+        "transfer",
+        "download",
+        "--server",
+        server.address,
+        "--file",
+        payload.name,
+        "--output",
+        str(destination),
+        config=server.config,
+        home=server.home,
+    )
+    assert not result.ok, "the download must refuse to overwrite the file"
+    assert destination.read_bytes() == b"do not touch me"
+    assert "overwrite" in (result.stderr + result.stdout).lower()
+
+    # The replacement is explicit.
+    result = binary.run(
+        "transfer",
+        "download",
+        "--server",
+        server.address,
+        "--file",
+        payload.name,
+        "--output",
+        str(destination),
+        "--overwrite",
+        config=server.config,
+        home=server.home,
+    )
+    assert result.ok, result.stderr
+    assert destination.read_bytes() == payload.read_bytes()
 
 
 def test_the_server_lists_its_files(binary, server: Deployment, payload: Path):

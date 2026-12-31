@@ -127,6 +127,27 @@ pub enum ControlMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    /// The server accepts the session.
+    ///
+    /// It is the first message the server sends, right after it read the
+    /// preamble of the session. It exists because TLS 1.3 lets a *client*
+    /// consider the handshake complete as soon as it has sent its own
+    /// `Finished`: when the server then refuses the client certificate —
+    /// which is exactly what mutual TLS does to an anonymous peer — the
+    /// client has already been told that the connection succeeded. The
+    /// welcome is the proof that the server accepted the session, and the
+    /// client waits for it before reporting a connection.
+    Welcome {
+        /// Version of the protocol spoken by the server.
+        version: String,
+        /// The identity the server read in the certificate of the client,
+        /// when the client was authenticated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
+        /// Whether the server authenticated the client with a certificate.
+        #[serde(default)]
+        authenticated: bool,
+    },
 }
 
 fn is_false(value: &bool) -> bool {
@@ -167,6 +188,7 @@ impl ControlMessage {
             ControlMessage::Error { .. } => "error",
             ControlMessage::ChunkStart { .. } => "chunk_start",
             ControlMessage::Ok { .. } => "ok",
+            ControlMessage::Welcome { .. } => "welcome",
         }
     }
 }

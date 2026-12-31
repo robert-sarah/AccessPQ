@@ -13,6 +13,12 @@ from typing import Iterator
 import pytest
 
 from accesspq.binary import Binary, find_binary
+from accesspq.prereq import (
+    can_capture_packets,
+    describe,
+    scapy_skip_reason,
+    tcpdump_skip_reason,
+)
 
 
 def free_port() -> int:
@@ -50,9 +56,44 @@ class Deployment:
         return self.root / "pki" / "certs" / "server.local.key"
 
     @property
+    def client_certificate(self) -> Path:
+        """The certificate the clients present to the server."""
+        return self.root / "pki" / "certs" / "client.local.crt"
+
+    @property
+    def client_key(self) -> Path:
+        """The key of the certificate the clients present."""
+        return self.root / "pki" / "certs" / "client.local.key"
+
+    @property
+    def client_name(self) -> str:
+        """The common name of the client certificate."""
+        return "client.local"
+
+    @property
+    def trail(self) -> Path:
+        """The signed audit trail of the deployment."""
+        return self.root / "audit" / "audit.log"
+
+    @property
+    def audit_key(self) -> Path:
+        """The key that signs the audit trail of the deployment."""
+        return self.root / "audit" / "audit.key"
+
+    @property
     def incoming(self) -> Path:
-        """The directory where the received files are written."""
+        """The directory where the received files are written.
+
+        The server isolates the clients from each other: the files sent by
+        this deployment's client land in a subdirectory of `incoming`, named
+        after the common name of its certificate.
+        """
         return self.root / "incoming"
+
+    @property
+    def client_incoming(self) -> Path:
+        """The directory where the files of this deployment's client land."""
+        return self.incoming / self.client_name
 
 
 @pytest.fixture(scope="session")
@@ -71,7 +112,12 @@ def home(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def pki(binary: Binary, tmp_path: Path) -> Path:
-    """A certificate authority, ready to issue server certificates."""
+    """A certificate authority, ready to issue server certificates.
+
+    It also issues the certificate the clients present: mutual TLS is on by
+    default, so a deployment needs a client certificate as much as a server
+    one.
+    """
     root = tmp_path / "pki"
     result = binary.run("pki", "init", "--root", str(root), "AccessPQ Test CA")
     assert result.ok, result.stderr
@@ -90,6 +136,21 @@ def pki(binary: Binary, tmp_path: Path) -> Path:
         "127.0.0.1",
     )
     assert result.ok, result.stderr
+
+    # The certificate of the client. The server authenticates its clients by
+    # default, and this is what they present.
+    result = binary.run(
+        "pki",
+        "issue",
+        "--root",
+        str(root),
+        "client.local",
+        "--days",
+        "365",
+        "--san",
+        "client.local",
+    )
+    assert result.ok, result.stderr
     return root
 
 
@@ -104,12 +165,28 @@ def config(tmp_path: Path, pki: Path) -> Path:
 listen = "127.0.0.1:{port}"
 file_dir = "{tmp_path / 'incoming'}"
 resume_dir = "{tmp_path / 'resume'}"
+# Every client has a directory of its own, and an upload never replaces a
+# file that is already stored.
+isolate_clients = true
+refuse_overwrite = true
 
 [tls]
 cert = "{pki / 'certs' / 'server.local.crt'}"
 key = "{pki / 'certs' / 'server.local.key'}"
 ca = "{pki / 'ca.crt'}"
+mtls = true
 require_pq = true
+
+# The certificate this node presents when it talks to a server: the server
+# authenticates its clients by default.
+client_cert = "{pki / 'certs' / 'client.local.crt'}"
+client_key = "{pki / 'certs' / 'client.local.key'}"
+
+[audit]
+enabled = true
+# The trail lives next to the deployment, and not in the home directory of
+# the user: the tests read it back.
+signing_key = "{tmp_path / 'audit' / 'audit.key'}"
 
 [client]
 ca = "{pki / 'ca.crt'}"
@@ -194,3 +271,39 @@ def payload(tmp_path: Path) -> Path:
     path = tmp_path / "payload.bin"
     path.write_bytes(bytes((index * 7 + 13) % 251 for index in range(256 * 1024)))
     return path
+
+
+# --------------------------------------------------------------- capabilities --
+#
+# Some tests need something the machine may not have: the `tcpdump` binary,
+# the right to capture packets, or scapy. They used to fail with a
+# `FileNotFoundError` or a `PermissionError`, which reads like a bug of the
+# program under test. They now skip, with a message that says what is
+# missing and how to provide it.
+
+
+def pytest_report_header(config) -> str:
+    """Print what the machine can do, at the top of the test report."""
+    return f"accesspq capabilities: {describe()}"
+
+
+@pytest.fixture
+def needs_tcpdump() -> None:
+    """Skip the test unless `tcpdump` can capture on this machine."""
+    reason = tcpdump_skip_reason()
+    if reason is not None:
+        pytest.skip(reason)
+
+
+@pytest.fixture
+def needs_packet_capture() -> None:
+    """Skip the test unless this process may capture packets."""
+    reason = scapy_skip_reason()
+    if reason is not None:
+        pytest.skip(reason)
+
+
+@pytest.fixture
+def capture_capability() -> bool:
+    """Whether this process may capture network traffic."""
+    return can_capture_packets()

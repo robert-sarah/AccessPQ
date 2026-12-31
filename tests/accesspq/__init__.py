@@ -6,4 +6,4 @@ server, and speaks the APQ-MP framing on its own, so that the tests can check
 the wire format independently of the implementation.
 """
 
-__all__ = ["binary", "control", "pki", "protocol"]
+__all__ = ["binary", "control", "prereq", "protocol"]

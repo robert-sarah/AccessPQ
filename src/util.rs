@@ -94,6 +94,28 @@ pub fn audit_root() -> PathBuf {
     config_root().join("audit")
 }
 
+/// A directory of its own for a test, unique in the whole process.
+///
+/// The unit tests run in parallel, in the same process. Two tests that name
+/// their scratch directory after the clock, or after the process identifier,
+/// end up sharing it: they then delete each other's files and fail at
+/// random. This helper gives every caller a directory nobody else can reach.
+#[cfg(test)]
+pub fn unique_temp_dir(prefix: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "accesspq-{prefix}-{}-{unique}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).expect("a temporary directory");
+    path
+}
+
 /// Create a directory (and parents) with owner-only permissions.
 pub fn ensure_private_dir(path: &Path) -> Result<()> {
     if !path.exists() {

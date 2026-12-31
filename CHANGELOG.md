@@ -11,6 +11,138 @@ The hardening pass that closes the adversarial test classes: the
 post-quantum proof, the bit flip, the fuzzing, the resume at 50 %, and the
 blind capture of an encrypted conversation.
 
+A second pass follows an external audit. Four of its findings were
+reproducible, and each one is closed below, with the test that keeps it
+closed.
+
+### Security
+
+#### The anonymous overwrite is closed
+
+A peer that was never authenticated could replace a file that somebody else
+had deposited. Three things stop it now, and all three are the default:
+
+* **The clients are authenticated.** `tls.mtls` is `true` out of the box,
+  and the client certificate is now *mandatory* — the verifier used to be
+  built with `allow_unauthenticated()`, which let an anonymous peer complete
+  the handshake even with mutual TLS switched on. Turning it off is an
+  explicit downgrade, and `config validate` reports it.
+* **The files are isolated per client.** Every authenticated client has a
+  directory of its own under `server.file_dir`, named after the common name
+  of its certificate. The listing and the download are scoped the same way:
+  a client neither sees nor overwrites the files of another one.
+  `server.isolate_clients = true`.
+* **An upload never overwrites.** `server.refuse_overwrite = true`. The two
+  exceptions concern the very file the transfer itself created: the
+  resumption of the same transfer, and the restart of an interrupted one.
+  The refusal is immediate, it says why, and it is written in the audit
+  trail (`transfer.refused`). The file is opened with `create_new`, so two
+  uploads racing for the same name cannot both win.
+
+#### The client is told when it is refused
+
+TLS 1.3 lets a client consider the handshake complete as soon as it has sent
+its own `Finished` — *before* the server has looked at the client
+certificate. A client without a certificate was therefore told that the
+connection had succeeded, while the server was closing it. The server now
+opens the session with a `welcome` message, and the client waits for it: no
+welcome, no connection. `accesspq connect` prints the identity the server
+read in the certificate.
+
+#### The truncated audit trail is detected
+
+A trail of 27 records cut down to 3 was still announced as "valid": the
+hash chain of the remaining records is perfectly intact, and a chain alone
+cannot tell a complete trail from a truncated one. Every append now writes
+a **signed anchor** next to the trail (`audit.log.anchor`) stating how many
+records it holds and the digest of the last one. The verification compares
+the two, and a shorter trail is refused with
+
+```
+the audit trail was TRUNCATED: it holds 3 record(s) but its anchor states 34.
+31 record(s) were removed from the end of the trail.
+```
+
+The sequence numbers are checked too: they start at zero and never skip, so
+records removed from the *front* of the trail are caught as well. A trail
+with no anchor at all is refused by default — its length cannot be
+established — and `--allow-unanchored` is there to check the chain alone.
+
+### Fixed
+
+#### The announced validity is the one written in the certificate
+
+The tool announced authorities valid until the year 24461 for certificates
+that expired in 2036, and could write a certificate whose `notAfter` was
+1970 while printing another date. Three causes, all closed:
+
+* the reported validity is now **read back from the DER file** that was just
+  written, and never computed on the side;
+* a date that cannot be represented in a certificate is an error instead of
+  a silent fallback to the Unix epoch;
+* a certificate never outlives its authority — the validity is shortened,
+  and the command says so. `--days` is bounded (1 to 36 525), and
+  `--days 8200000` is refused.
+
+`accesspq inspect pki` and `accesspq pki list` now print the validity read
+from the certificates, and flag an expired one.
+
+#### A CA certificate is recognised as one
+
+The check that refuses a CA certificate configured as the server certificate
+never fired: the DER parser skipped two bytes for the `critical` flag of
+`basicConstraints`, which is three bytes long, so it answered `false` for
+every real authority certificate. The parser now walks complete
+tag-length-value elements.
+
+#### `accesspq transfer download --output`
+
+The destination was ambiguous, and the one reproducible functional failure
+of the audit. The rule is now stated in `--help`, and it is the only one:
+
+* `--output PATH` is the file to write — a path that does not exist is never
+  turned into a directory;
+* `--output-dir DIR` is a directory, created when it is missing;
+* an existing directory given to `--output` still receives the file, as
+  before, but it is now documented;
+* neither option writes `./<name>`;
+* `--overwrite` is required to replace a local file.
+
+### Added
+
+#### The certificate usage
+
+`accesspq pki issue --usage server|client|both` (default `both`). A
+certificate issued before this change carried `serverAuth` only, and was
+refused by a server that authenticates its clients. `tls.client_cert` and
+`tls.client_key` configure the certificate this node presents when *it*
+connects.
+
+#### The test suites
+
+* The directory tests no longer share a scratch directory: they named it
+  after the clock, and `cargo test`, which runs them in parallel, made two
+  of them use the same one. Every fixture now has a unique directory.
+* The non-interactive mode is tested for what it does, and not for how the
+  suite was launched: the decision is a pure function of its inputs, and the
+  Python test drives a real pseudo terminal, so it proves something whatever
+  `pytest` is attached to.
+* The network capture tests detect what the machine can do — `tcpdump`, the
+  right to capture, scapy — and are skipped with the reason instead of
+  failing. The header of the report says what was detected.
+* The control plane is built by the test suite itself when it is missing and
+  Go is available.
+* A new suite covers the paths given on the command line
+  (`tests/test_cli_paths.py`), which is where the remaining incoherence was.
+
+#### The example scripts
+
+They looked for the binary in `/opt/at/release/accesspq`, which exists on no
+machine but the one they were written on. `scripts/lib.sh` finds it — `BIN`,
+`CARGO_TARGET_DIR`, the build tree, or the `PATH` — and builds it when it is
+missing. The working directory is created inside the source tree. Both
+scripts now run, unmodified, from a fresh checkout.
+
 ### Added
 
 #### The transport

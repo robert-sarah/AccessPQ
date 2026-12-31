@@ -308,6 +308,11 @@ pub struct TlsOptions {
     pub require_pq: bool,
     /// Require a client certificate.
     pub mtls: bool,
+    /// Accept a client that presents no certificate, even when `mtls` is on.
+    ///
+    /// Off by default: with it, the server has no identity to attach to the
+    /// connection, and the isolation of the files per client is lost.
+    pub allow_unauthenticated_clients: bool,
     /// Trust anchor used to validate the peer.
     pub ca: Option<std::path::PathBuf>,
     /// Expected SHA-256 fingerprint of the peer leaf certificate.
@@ -371,10 +376,19 @@ pub fn server_config(
         let builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(root_roots(roots)),
             provider.clone(),
-        )
-        .allow_unauthenticated()
-        .build()
-        .map_err(|e| Error::pki(format!("cannot build the client verifier: {e}")))?;
+        );
+        // The client certificate is *mandatory* unless the operator asked
+        // for the opposite in so many words. Without this, rustls would let
+        // an anonymous peer complete the handshake, and the server would
+        // have no identity to isolate its files with.
+        let builder = if options.allow_unauthenticated_clients {
+            builder.allow_unauthenticated()
+        } else {
+            builder
+        };
+        let builder = builder
+            .build()
+            .map_err(|e| Error::pki(format!("cannot build the client verifier: {e}")))?;
         Arc::new(RecordingClientCertVerifier::new(builder))
     } else {
         Arc::new(rustls::server::NoClientAuth)
@@ -455,6 +469,79 @@ pub fn client_config(options: &TlsOptions) -> Result<rustls::ClientConfig> {
 fn root_roots(roots: rustls::RootCertStore) -> rustls::RootCertStore {
     roots
 }
+
+/// The identity of an authenticated peer, taken from its certificate.
+///
+/// The server isolates the files of every client with it, so it must never
+/// come from anything the peer simply *claims*: it is read from the
+/// certificate that the authority signed and that the TLS handshake
+/// verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerIdentity {
+    /// Common name of the leaf certificate, when it carries one.
+    pub common_name: Option<String>,
+    /// SHA-256 fingerprint of the leaf certificate, in hexadecimal.
+    pub fingerprint: String,
+}
+
+impl PeerIdentity {
+    /// The name of the directory that holds the files of this client.
+    ///
+    /// The common name is preferred, because the authority issues one
+    /// certificate per common name and the operator can read the result.
+    /// When the certificate carries no usable common name, the fingerprint
+    /// is used: it is unique by construction.
+    pub fn directory_name(&self) -> String {
+        if let Some(name) = &self.common_name {
+            let sanitised: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let sanitised = sanitised.trim_matches('.').to_string();
+            if !sanitised.is_empty() && sanitised.len() <= 64 {
+                return sanitised;
+            }
+        }
+        // 32 hexadecimal characters: long enough to avoid a collision, short
+        // enough to stay readable.
+        self.fingerprint.chars().take(32).collect()
+    }
+}
+
+/// Read the identity of the peer of a QUIC connection.
+///
+/// The certificate chain is the one the TLS layer verified during the
+/// handshake: when mutual TLS is mandatory, a connection that reached this
+/// point carries a certificate that the authority signed. The function
+/// returns `None` when the peer presented no certificate.
+pub fn peer_identity(connection: &quinn::Connection) -> Option<PeerIdentity> {
+    let identity = connection.peer_identity()?;
+    let chain = identity
+        .downcast_ref::<Vec<CertificateDer<'static>>>()?
+        .clone();
+    let leaf = chain.first()?;
+    let fingerprint = hex::encode(crate::crypto::sha256(leaf.as_ref()));
+    let common_name = crate::config::validate::parse_certificate(leaf.as_ref())
+        .and_then(|info| info.subject_cn);
+    Some(PeerIdentity {
+        common_name,
+        fingerprint,
+    })
+}
+
+/// The identity given to a peer that presented no certificate.
+///
+/// It is only reachable when the operator explicitly enabled
+/// `tls.allow_unauthenticated_clients`, or when mutual TLS is off. Such a
+/// peer is confined to a directory of its own, so that it cannot reach the
+/// files of the authenticated clients.
+pub const ANONYMOUS_CLIENT: &str = "anonymous";
 
 #[cfg(test)]
 mod tests {

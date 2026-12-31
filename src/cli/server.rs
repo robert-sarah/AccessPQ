@@ -45,6 +45,7 @@ pub fn server_settings(config: &Config, listen: Option<&str>) -> Result<ServerSe
     tls.alpn = vec![config.tls.alpn.as_bytes().to_vec()];
     tls.require_pq = config.tls.require_pq;
     tls.mtls = config.tls.mtls;
+    tls.allow_unauthenticated_clients = config.tls.allow_unauthenticated_clients;
     tls.ca = config.tls.ca.clone();
     tls.pin = config.tls.pin.clone();
     tls.enable_0rtt = config.tls.enable_0rtt;
@@ -73,6 +74,8 @@ pub fn server_settings(config: &Config, listen: Option<&str>) -> Result<ServerSe
         e2ee_relay: config.server.e2ee_relay,
         aead: crate::crypto::aead::AeadAlgorithm::parse(&config.tls.aead)?,
         history_limit: 1000,
+        isolate_clients: config.server.isolate_clients,
+        refuse_overwrite: config.server.refuse_overwrite,
     })
 }
 
@@ -143,9 +146,31 @@ pub fn serve(args: ServeArgs, config: &Config, _json: bool) -> Result<i32> {
     println!("  application AEAD : {}", config.tls.aead);
     println!(
         "  mutual TLS : {}",
-        if config.tls.mtls { "yes" } else { "no" }
+        if !config.tls.mtls {
+            "no (clients are NOT authenticated)".to_string()
+        } else if config.tls.allow_unauthenticated_clients {
+            "yes (unauthenticated clients accepted)".to_string()
+        } else {
+            "yes (client certificate required)".to_string()
+        }
     );
     println!("  received files : {}", config.server.file_dir.display());
+    println!(
+        "  file isolation : {}",
+        if config.server.isolate_clients {
+            "one directory per client certificate"
+        } else {
+            "shared directory (clients are not isolated)"
+        }
+    );
+    println!(
+        "  overwrite : {}",
+        if config.server.refuse_overwrite {
+            "refused"
+        } else {
+            "allowed (existing files are replaced)"
+        }
+    );
     println!(
         "  audit trail : {}",
         if config.audit.enabled {
@@ -313,7 +338,11 @@ async fn bench_inner(args: BenchArgs, config: &Config) -> Result<BenchResult> {
 
     // The payload is written once in a temporary file, then uploaded at each
     // round.
-    let directory = std::env::temp_dir().join(format!("accesspq-bench-{}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!(
+        "accesspq-bench-{}-{}",
+        std::process::id(),
+        crate::util::now_millis()
+    ));
     crate::util::ensure_private_dir(&directory)?;
     let payload = directory.join("payload.bin");
     let size = args.size * 1024 * 1024;
@@ -478,20 +507,111 @@ pub fn test(_args: TestArgs, config: &Config, json: bool) -> Result<i32> {
 }
 
 /// Open a local server, connect to it, and check the handshake.
+///
+/// The node authenticates its clients by default, so the loopback check needs
+/// a client certificate too. When the configuration carries one, it is used;
+/// otherwise a certificate authority and a client certificate are generated
+/// for the duration of the check, in a directory of their own that is removed
+/// afterwards. Without this, the diagnostic would fail on every correctly
+/// configured node — it did, as soon as the clients had to be authenticated.
 fn loopback(config: &Config) -> Result<TestResult> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| Error::other(format!("cannot start the runtime: {e}")))?;
 
-    let settings = server_settings(config, Some("127.0.0.1:0"))?;
+    let mut settings = server_settings(config, Some("127.0.0.1:0"))?;
+
+    // The credentials the loopback client presents.
+    let scratch = std::env::temp_dir().join(format!(
+        "accesspq-loopback-{}-{}",
+        std::process::id(),
+        crate::util::now_millis()
+    ));
+    let mut generated = false;
+    if settings.tls.mtls && (config.tls.client_cert.is_none() || config.tls.client_key.is_none()) {
+        // The server of the check trusts the authority of the configuration,
+        // when there is one; otherwise the whole chain is generated here.
+        let authority = match &config.tls.ca {
+            Some(ca) => ca.clone(),
+            None => {
+                generated = true;
+                crate::util::ensure_private_dir(&scratch)?;
+                let pki = crate::pki::Pki::open(&scratch)?;
+                let _ = pki.init("AccessPQ Loopback CA", crate::pki::KeyType::P256);
+                pki.ca_certificate().map(|_| ())?;
+                scratch.join("ca.crt")
+            }
+        };
+        settings.tls.ca = Some(authority.clone());
+
+        // A client certificate signed by that authority. It is issued in the
+        // authority of the configuration when it exists and is usable, and in
+        // the throwaway one otherwise.
+        let issuer_root = if generated {
+            scratch.clone()
+        } else {
+            authority
+                .parent()
+                .and_then(|ca| ca.parent())
+                .map(|root| root.to_path_buf())
+                .unwrap_or_else(|| scratch.clone())
+        };
+        let pki = crate::pki::Pki::open(&issuer_root)?;
+        if !pki.is_initialised() {
+            generated = true;
+            crate::util::ensure_private_dir(&scratch)?;
+            let pki = crate::pki::Pki::open(&scratch)?;
+            pki.init("AccessPQ Loopback CA", crate::pki::KeyType::P256)?;
+            let _ = pki.issue_for(
+                "loopback-client",
+                1,
+                &["localhost".to_string()],
+                crate::pki::KeyType::P256,
+                crate::pki::Usage::Client,
+            )?;
+            settings.tls.ca = Some(scratch.join("ca.crt"));
+        } else {
+            let _ = pki.issue_for(
+                "loopback-client",
+                1,
+                &["localhost".to_string()],
+                crate::pki::KeyType::P256,
+                crate::pki::Usage::Client,
+            )?;
+        }
+    }
 
     runtime.block_on(async move {
-        let server = Server::bind(settings, None)?;
+        let server = Server::bind(settings.clone(), None)?;
         let address = server.local_addr()?;
         let server = std::sync::Arc::new(server);
         let closer = server.clone();
         let handle = tokio::spawn(async move { closer.run().await });
+
+        // The client presents the certificate of the configuration, or the
+        // one that was just issued for this check.
+        let (client_cert, client_key) = match (&config.tls.client_cert, &config.tls.client_key) {
+            (Some(cert), Some(key)) => (Some(cert.clone()), Some(key.clone())),
+            _ => {
+                let root = if generated {
+                    scratch.clone()
+                } else {
+                    config
+                        .tls
+                        .ca
+                        .as_ref()
+                        .and_then(|ca| ca.parent())
+                        .and_then(|ca| ca.parent())
+                        .map(|root| root.to_path_buf())
+                        .unwrap_or_else(|| scratch.clone())
+                };
+                (
+                    Some(root.join("certs").join("loopback-client.crt")),
+                    Some(root.join("certs").join("loopback-client.key")),
+                )
+            }
+        };
 
         let mut client_settings = ClientSettings {
             server_name: config
@@ -500,25 +620,32 @@ fn loopback(config: &Config) -> Result<TestResult> {
                 .clone()
                 .unwrap_or_else(|| "localhost".to_string()),
             tls: TlsOptions {
-                ca: config.client.ca.clone(),
+                ca: config.client.ca.clone().or_else(|| config.tls.ca.clone()),
                 insecure: config.client.insecure,
+                client_cert,
+                client_key,
                 ..TlsOptions::new()
             },
             timeout: Duration::from_millis(config.client.timeout_ms),
             aead: crate::crypto::aead::AeadAlgorithm::parse(&config.tls.aead)?,
         };
         client_settings.tls.require_pq = config.tls.require_pq;
+        client_settings.tls.mtls = config.tls.mtls;
 
         let outcome = Client::connect(address, &client_settings).await;
         let result = match outcome {
             Ok(client) => {
                 let rtt = client.rtt();
+                let identity = client
+                    .session()
+                    .and_then(|info| info.client.clone())
+                    .unwrap_or_else(|| "anonymous".to_string());
                 client.close();
                 TestResult {
                     name: "loopback".into(),
                     passed: true,
                     detail: format!(
-                        "handshake succeeded, rtt {:.3} ms, AEAD {}",
+                        "handshake succeeded, rtt {:.3} ms, AEAD {}, client identity {identity}",
                         rtt.as_secs_f64() * 1000.0,
                         client_settings.aead
                     ),
@@ -533,13 +660,20 @@ fn loopback(config: &Config) -> Result<TestResult> {
 
         server.close();
         let _ = handle.await;
+        if generated {
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
         Ok(result)
     })
 }
 
 /// Check that the audit trail can be written and verified.
 fn audit_check(_config: &Config) -> Result<TestResult> {
-    let directory = std::env::temp_dir().join(format!("accesspq-audit-{}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!(
+        "accesspq-audit-{}-{}",
+        std::process::id(),
+        crate::util::now_millis()
+    ));
     crate::util::ensure_private_dir(&directory)?;
     let key_path = directory.join("audit.key");
     let log_path = directory.join("audit.log");

@@ -17,7 +17,134 @@ use rcgen::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::config::validate::{declared_validity, declared_validity_of_pem};
 use crate::error::{Error, Result};
+
+/// Longest validity accepted for an issued certificate, in days.
+///
+/// A hundred years. Beyond that the date stops being meaningful — and the
+/// tool used to announce a validity in the year 24461 while the certificate
+/// it had just written expired in 1970, because the timestamp did not fit in
+/// the certificate and the error was swallowed. The limit makes the question
+/// impossible to ask by accident.
+pub const MAX_CERTIFICATE_DAYS: i64 = 36_525;
+
+/// Longest validity accepted for the certificate of the authority, in days.
+pub const CA_VALIDITY_DAYS: i64 = 365 * 10;
+
+/// Convert a Unix timestamp into the date type of the certificates.
+///
+/// The conversion used to fall back to the Unix epoch when the value did not
+/// fit: the certificate was then written with a validity ending in 1970,
+/// while the record — and the output of the command — announced the date
+/// that had been asked for. A date that cannot be represented is now an
+/// error, reported before anything is written.
+fn timestamp(seconds: i64) -> Result<time::OffsetDateTime> {
+    time::OffsetDateTime::from_unix_timestamp(seconds).map_err(|_| {
+        Error::pki(format!(
+            "the validity date {} cannot be represented in a certificate: \
+             choose a shorter validity",
+            crate::util::format_rfc3339(seconds.max(0) as u64)
+        ))
+    })
+}
+
+/// The longest date an X.509 certificate can carry (9999-12-31T23:59:59Z).
+const MAX_X509_SECONDS: i64 = 253_402_300_799;
+
+/// Check a validity asked for in days, and return the instant it ends.
+///
+/// The rules are stated once, here, and every issuance goes through them:
+///
+/// * the number of days is at least one, and at most
+///   [`MAX_CERTIFICATE_DAYS`];
+/// * the instant it ends can be represented in a certificate;
+/// * a certificate never outlives the authority that signs it — the validity
+///   is shortened, and the caller is told.
+fn validity_end(now: i64, days: i64, issuer_not_after: Option<i64>) -> Result<(i64, bool)> {
+    if days < 1 {
+        return Err(Error::pki(format!(
+            "a certificate must be valid for at least one day, {days} was asked for"
+        )));
+    }
+    if days > MAX_CERTIFICATE_DAYS {
+        return Err(Error::pki(format!(
+            "a certificate cannot be valid for {days} days: the maximum is \
+             {MAX_CERTIFICATE_DAYS} days (about a hundred years)"
+        )));
+    }
+    let end = days
+        .checked_mul(86_400)
+        .and_then(|span| now.checked_add(span))
+        .ok_or_else(|| {
+            Error::pki("the requested validity overflows the calendar".to_string())
+        })?;
+    if end > MAX_X509_SECONDS {
+        return Err(Error::pki(
+            "the requested validity ends after the year 9999, which X.509 cannot represent"
+                .to_string(),
+        ));
+    }
+    // A certificate is never valid longer than the authority that signed it:
+    // every client would refuse it, and the tool would have announced a date
+    // that means nothing.
+    match issuer_not_after {
+        Some(issuer_end) if end > issuer_end => Ok((issuer_end, true)),
+        _ => Ok((end, false)),
+    }
+}
+
+/// What a certificate may be used for.
+///
+/// A server certificate and a client certificate differ by their extended
+/// key usage. AccessPQ authenticates its *clients* by default, so the
+/// authority must be able to issue both — and a certificate issued for a
+/// device that both serves and connects needs the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Usage {
+    /// The certificate authenticates a server.
+    Server,
+    /// The certificate authenticates a client — what mutual TLS asks for.
+    Client,
+    /// Both, for a device that serves and connects.
+    #[default]
+    Both,
+}
+
+impl Usage {
+    /// Parse the textual representation.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "server" | "serverauth" => Ok(Usage::Server),
+            "client" | "clientauth" => Ok(Usage::Client),
+            "both" | "server+client" | "any" => Ok(Usage::Both),
+            other => Err(Error::config(format!(
+                "unknown usage: {other} (expected `server`, `client` or `both`)"
+            ))),
+        }
+    }
+
+    /// The textual representation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Usage::Server => "server",
+            Usage::Client => "client",
+            Usage::Both => "both",
+        }
+    }
+
+    /// The extended key usages written in the certificate.
+    fn extended_key_usages(self) -> Vec<rcgen::ExtendedKeyUsagePurpose> {
+        match self {
+            Usage::Server => vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth],
+            Usage::Client => vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth],
+            Usage::Both => vec![
+                rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+                rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            ],
+        }
+    }
+}
 
 /// The algorithm used for the certificate keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -221,10 +348,10 @@ impl Pki {
             KeyUsagePurpose::CrlSign,
             KeyUsagePurpose::DigitalSignature,
         ];
-        let now = crate::util::now_secs();
-        let not_after = now + 365 * 10 * 86_400;
-        params.not_before = timestamp(now);
-        params.not_after = timestamp(not_after);
+        let now = crate::util::now_secs() as i64;
+        let (not_after, _) = validity_end(now, CA_VALIDITY_DAYS, None)?;
+        params.not_before = timestamp(now)?;
+        params.not_after = timestamp(not_after)?;
 
         let certificate = params
             .self_signed(&key)
@@ -232,6 +359,13 @@ impl Pki {
 
         crate::util::atomic_write(&self.ca_key_path(), key.serialize_pem().as_bytes())?;
         crate::util::atomic_write(&self.ca_cert_path(), certificate.pem().as_bytes())?;
+
+        // The validity that is reported is the one that is *written in the
+        // certificate*, read back from the DER. Announcing a date computed
+        // on the side is how the tool ended up promising a validity in the
+        // year 24461 for a certificate that expired in 2036.
+        let (not_before, not_after) = declared_validity(certificate.der().as_ref())
+            .unwrap_or((now, not_after));
 
         let index = PkiIndex {
             ca: CaInfo {
@@ -258,8 +392,8 @@ impl Pki {
             common_name: name.to_string(),
             sans: Vec::new(),
             serial: serial_hex,
-            not_before: crate::util::format_rfc3339(now),
-            not_after: crate::util::format_rfc3339(not_after),
+            not_before: crate::util::format_rfc3339(not_before.max(0) as u64),
+            not_after: crate::util::format_rfc3339(not_after.max(0) as u64),
             revoked: false,
             revoked_reason: None,
             revoked_at: None,
@@ -428,6 +562,23 @@ impl Pki {
         sans: &[String],
         key_type: KeyType,
     ) -> Result<CertificateRecord> {
+        self.issue_for(common_name, days, sans, key_type, Usage::default())
+    }
+
+    /// Issue a leaf certificate for a given usage.
+    ///
+    /// [`Usage::Client`] is what mutual TLS needs: a certificate that only
+    /// carries `serverAuth` is refused by a server that authenticates its
+    /// clients, with "certificate does not allow extended key usage for
+    /// client authentication".
+    pub fn issue_for(
+        &self,
+        common_name: &str,
+        days: i64,
+        sans: &[String],
+        key_type: KeyType,
+        usage: Usage,
+    ) -> Result<CertificateRecord> {
         if !self.is_initialised() {
             return Err(Error::pki(
                 "the authority is not initialised; run `accesspq pki init` first".to_string(),
@@ -482,10 +633,34 @@ impl Pki {
             KeyUsagePurpose::DigitalSignature,
             KeyUsagePurpose::KeyEncipherment,
         ];
-        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        params.extended_key_usages = usage.extended_key_usages();
         let now = crate::util::now_secs() as i64;
-        params.not_before = timestamp(now as u64);
-        params.not_after = timestamp((now + days * 86_400) as u64);
+
+        // The authority that signs this certificate: a certificate that
+        // outlives it would be refused by every client, and announcing such
+        // a validity is exactly the bug this code exists to prevent. The
+        // validity is therefore shortened to the one of the authority.
+        let issuer_not_after = declared_validity_of_pem(&ca_cert_pem).map(|(_, end)| end);
+        let (not_after, shortened) = validity_end(now, days, issuer_not_after)?;
+        if let Some(issuer_end) = issuer_not_after
+            && now >= issuer_end
+        {
+            return Err(Error::pki(format!(
+                "the authority certificate expired on {}: renew it with `accesspq pki init` \
+                 before issuing new certificates",
+                crate::util::format_rfc3339(issuer_end.max(0) as u64)
+            )));
+        }
+        if shortened {
+            tracing::warn!(
+                requested_days = days,
+                not_after = %crate::util::format_rfc3339(not_after.max(0) as u64),
+                "the requested validity outlived the authority: it was shortened to the expiry \
+                 of the authority certificate"
+            );
+        }
+        params.not_before = timestamp(now)?;
+        params.not_after = timestamp(not_after)?;
 
         // The issuer is rebuilt from the description stored in the index: the
         // authority certificate itself is only needed for the distribution.
@@ -526,12 +701,19 @@ impl Pki {
         crate::util::atomic_write(&self.cert_path(&common_name), certificate.pem().as_bytes())?;
         crate::util::atomic_write(&self.key_path(&common_name), key.serialize_pem().as_bytes())?;
 
+        // The dates that are recorded — and printed — are the ones that are
+        // written in the certificate, read back from the DER that was just
+        // produced. The tool can no longer announce a validity that its own
+        // certificate contradicts.
+        let (not_before, not_after) =
+            declared_validity(certificate.der().as_ref()).unwrap_or((now, not_after));
+
         let record = CertificateRecord {
             common_name: common_name.clone(),
             sans: sans.to_vec(),
             serial: serial_hex,
-            not_before: crate::util::format_rfc3339(now as u64),
-            not_after: crate::util::format_rfc3339((now + days * 86_400) as u64),
+            not_before: crate::util::format_rfc3339(not_before.max(0) as u64),
+            not_after: crate::util::format_rfc3339(not_after.max(0) as u64),
             revoked: false,
             revoked_reason: None,
             revoked_at: None,
@@ -573,15 +755,32 @@ impl Pki {
     /// The validity window of an issued certificate.
     ///
     /// The window is an exact interval: a certificate issued at the end of
-    /// the year does not expire at the first of January.
+    /// the year does not expire at the first of January. Both bounds are
+    /// read from the certificate itself.
     pub fn certificate_validity(&self, common_name: &str) -> Result<(u64, u64)> {
         let pem = self.certificate(common_name)?;
-        let der = CertificateDer::from_pem_slice(pem.as_bytes())
-            .map_err(|e| Error::pki(format!("the certificate cannot be read: {e}")))?;
-        let info = crate::config::validate::parse_certificate(der.as_ref())
+        let (not_before, not_after) = declared_validity_of_pem(&pem)
             .ok_or_else(|| Error::pki("the certificate cannot be parsed".to_string()))?;
-        let now = crate::util::now_millis() / 1000;
-        Ok((now, info.not_after.max(0) as u64))
+        Ok((not_before.max(0) as u64, not_after.max(0) as u64))
+    }
+
+    /// The validity window of the certificate of the authority, read from
+    /// the certificate itself.
+    ///
+    /// This is the only answer to "until when is this authority valid?": the
+    /// index of the authority is a convenience, the certificate is the truth.
+    pub fn authority_validity(&self) -> Result<(u64, u64)> {
+        let pem = self.ca_certificate()?;
+        let (not_before, not_after) = declared_validity_of_pem(&pem).ok_or_else(|| {
+            Error::pki("the certificate of the authority cannot be parsed".to_string())
+        })?;
+        Ok((not_before.max(0) as u64, not_after.max(0) as u64))
+    }
+
+    /// Whether the certificate of the authority has expired.
+    pub fn authority_has_expired(&self) -> Result<bool> {
+        let (_, not_after) = self.authority_validity()?;
+        Ok(crate::util::now_secs() >= not_after)
     }
 
     pub fn certificate(&self, common_name: &str) -> Result<String> {
@@ -608,8 +807,8 @@ impl Pki {
         let issuer = rcgen::Issuer::from_params(&ca_params, ca_key);
         let now = crate::util::now_secs() as i64;
         let mut params = CertificateRevocationListParams {
-            this_update: timestamp(now as u64),
-            next_update: timestamp(now as u64 + 365 * 86_400),
+            this_update: timestamp(now)?,
+            next_update: timestamp(now + 365 * 86_400)?,
             crl_number: random_serial(),
             issuing_distribution_point: None,
             revoked_certs: Vec::new(),
@@ -620,7 +819,7 @@ impl Pki {
             let serial = SerialNumber::from_slice(&hex::decode(&record.serial).unwrap_or_default());
             params.revoked_certs.push(rcgen::RevokedCertParams {
                 serial_number: serial,
-                revocation_time: timestamp(now as u64),
+                revocation_time: timestamp(now)?,
                 reason_code: Some(rcgen::RevocationReason::KeyCompromise),
                 invalidity_date: None,
             });
@@ -766,15 +965,6 @@ fn ed25519_seed(der: &[u8]) -> Result<[u8; 32]> {
     let mut seed = [0u8; 32];
     seed.copy_from_slice(&der[start..start + 32]);
     Ok(seed)
-}
-
-/// Convert a Unix timestamp into the date type of the certificates.
-///
-/// The validity of a certificate is an exact instant: a certificate issued
-/// at the end of the year must not expire at the first of January.
-fn timestamp(seconds: u64) -> time::OffsetDateTime {
-    time::OffsetDateTime::from_unix_timestamp(seconds as i64)
-        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
 }
 
 #[cfg(test)]

@@ -219,14 +219,75 @@ fn validate_tls(config: &Config, findings: &mut Vec<Finding>) {
     }
 
     // Mutual TLS.
+    //
+    // The clients are authenticated by default: a node that holds a
+    // certificate must be able to check the certificate of its clients.
     if tls.mtls {
         match &tls.ca {
-            Some(_) => findings.push(Finding::ok("Mutual TLS is enabled")),
-            None => findings.push(Finding::err_with(
-                "Mutual TLS is enabled but no certificate authority is configured",
-                "set `tls.ca` to the CA bundle used to validate client certificates",
-            )),
+            Some(_) => findings.push(Finding::ok(if tls.allow_unauthenticated_clients {
+                "Mutual TLS is enabled, but unauthenticated clients are accepted too"
+                    .to_string()
+            } else {
+                "Mutual TLS is enabled and client certificates are mandatory".to_string()
+            })),
+            None => {
+                // An unprovisioned configuration — the empty document, or a
+                // configuration no certificate was added to yet — is not an
+                // error: it cannot start a server anyway. As soon as the node
+                // holds a certificate, a missing authority *is* an error,
+                // because the server would have no way to authenticate the
+                // clients that connect to it.
+                if tls.cert.is_some() || tls.key.is_some() {
+                    findings.push(Finding::err_with(
+                        "Mutual TLS is enabled but no certificate authority is configured",
+                        "set `tls.ca` to the CA bundle used to validate client certificates, \
+                         and issue the client certificates with `accesspq pki issue`",
+                    ));
+                } else {
+                    findings.push(Finding::warn_with(
+                        "Mutual TLS is enabled but no certificate authority is configured yet",
+                        "set `tls.ca` to the CA bundle used to validate client certificates; \
+                         the server refuses to start without it",
+                    ));
+                }
+            }
         }
+        if tls.allow_unauthenticated_clients {
+            findings.push(Finding::warn_with(
+                "Clients without a certificate are accepted",
+                "set `tls.allow_unauthenticated_clients = false`: an anonymous client has no \
+                 identity, so its files cannot be isolated from the files of the others",
+            ));
+        }
+    } else {
+        findings.push(Finding::warn_with(
+            "Mutual TLS is disabled: the clients are not authenticated",
+            "set `tls.mtls = true` and configure `tls.ca`; without it any peer that reaches \
+             the listener can deposit and read files",
+        ));
+    }
+
+    // The certificate this node presents when it acts as a client.
+    match (&tls.client_cert, &tls.client_key) {
+        (Some(cert), Some(key)) => {
+            if !cert.exists() {
+                findings.push(Finding::err(format!(
+                    "The client certificate {} does not exist",
+                    cert.display()
+                )));
+            }
+            if !key.exists() {
+                findings.push(Finding::err(format!(
+                    "The client private key {} does not exist",
+                    key.display()
+                )));
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => findings.push(Finding::err_with(
+            "The client certificate and its private key go together",
+            "set both `tls.client_cert` and `tls.client_key`",
+        )),
+        (None, None) => {}
     }
 
     // Certificate pinning.
@@ -552,12 +613,20 @@ fn validate_certificate_pair(cert: &Path, key: &Path) -> Result<CertificateRepor
 
 /// Information extracted from a DER certificate.
 pub(crate) struct CertInfo {
+    /// `notBefore`, as a Unix timestamp.
+    pub(crate) not_before: i64,
     /// `notAfter`, as a Unix timestamp.
     pub(crate) not_after: i64,
     /// Whether the certificate carries the `basicConstraints` CA flag.
     is_ca: bool,
     /// The raw SubjectPublicKeyInfo of the certificate.
     pub(crate) spki: Vec<u8>,
+    /// The `commonName` of the subject, when it carries one.
+    ///
+    /// The server uses it to name the directory that holds the files of an
+    /// authenticated client. It is only read from a certificate that the
+    /// authority signed and that the TLS handshake verified.
+    pub(crate) subject_cn: Option<String>,
 }
 
 /// Parse the fields AccessPQ needs from a DER certificate.
@@ -594,17 +663,56 @@ pub(crate) fn parse_certificate(der: &[u8]) -> Option<CertInfo> {
 
     let spki_index = validity_index + 2;
     let (_, spki_element, _, spki_end) = *elements.get(spki_index)?;
-    let not_after =
-        parse_validity_sequence(&der[elements[validity_index].2..elements[validity_index].3])
-            .map(|(na, _)| na)?;
+    let (not_before, not_after) =
+        parse_validity_sequence(&der[elements[validity_index].2..elements[validity_index].3])?;
+
+    // The subject sits between the validity and the SubjectPublicKeyInfo.
+    let subject_cn = elements
+        .get(validity_index + 1)
+        .and_then(|(_, _, start, end)| common_name(&der[*start..*end]));
 
     Some(CertInfo {
+        not_before,
         not_after,
         is_ca: basic_constraints_ca(der),
         // The whole element, tag and length included, is the
         // SubjectPublicKeyInfo of the certificate.
         spki: der[spki_element..spki_end].to_vec(),
+        subject_cn,
     })
+}
+
+/// Read the `commonName` (OID 2.5.4.3) from the content of a `Name`.
+///
+/// `Name ::= SEQUENCE OF SET OF SEQUENCE { type, value }`. The walk is
+/// deliberately tolerant: it looks for the encoded OID `06 03 55 04 03`
+/// inside the subject and reads the string that follows it. A certificate
+/// whose subject cannot be read simply carries no common name.
+fn common_name(subject: &[u8]) -> Option<String> {
+    // OID 2.5.4.3 (id-at-commonName), encoded as 06 03 55 04 03.
+    const OID: [u8; 5] = [0x06, 0x03, 0x55, 0x04, 0x03];
+
+    let mut index = 0usize;
+    while index + OID.len() < subject.len() {
+        if subject[index..index + OID.len()] == OID {
+            let mut offset = index + OID.len();
+            let (tag, start, end) = read_tlv(subject, &mut offset)?;
+            // The value is a DirectoryString: UTF8String, PrintableString,
+            // IA5String, TeletexString or BMPString. Only the ASCII friendly
+            // ones are read; anything else is reported as absent rather
+            // than guessed.
+            if matches!(tag, 0x0C | 0x13 | 0x16 | 0x14) {
+                let value = std::str::from_utf8(&subject[start..end]).ok()?;
+                let value = value.trim().to_string();
+                if !value.is_empty() {
+                    return Some(value);
+                }
+            }
+            return None;
+        }
+        index += 1;
+    }
+    None
 }
 
 /// Read a DER tag-length-value, returning `(tag, content_start, content_end)`.
@@ -627,14 +735,17 @@ fn read_tlv(buf: &[u8], offset: &mut usize) -> Option<(u8, usize, usize)> {
 ///
 /// The slice is the content of the sequence, so it starts with the first
 /// time.
-fn parse_validity_sequence(inner: &[u8]) -> Option<(i64, bool)> {
+fn parse_validity_sequence(inner: &[u8]) -> Option<(i64, i64)> {
     let mut offset = 0usize;
     let mut times = Vec::new();
     for _ in 0..2 {
         let (tag, start, end) = read_tlv(inner, &mut offset)?;
         times.push(parse_asn1_time(tag, &inner[start..end])?);
     }
-    Some((*times.last()?, false))
+    match times.as_slice() {
+        [not_before, not_after] => Some((*not_before, *not_after)),
+        _ => None,
+    }
 }
 
 /// Parse an ASN.1 UTCTime or GeneralizedTime into a Unix timestamp.
@@ -687,32 +798,74 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// at its exact place: `SEQUENCE { BOOLEAN TRUE }` inside the OCTET STRING
 /// that wraps the value of the extension. A leaf certificate carries
 /// `BOOLEAN FALSE`, or no boolean at all.
+///
+/// The parser walks complete tag-length-value elements. It used to skip a
+/// fixed two bytes for the `critical` flag, which is three bytes long
+/// (`01 01 FF`): the walk landed on the value of the flag instead of on the
+/// OCTET STRING, and the function answered `false` for *every* real
+/// authority certificate. The check that refuses a CA certificate used as a
+/// server certificate therefore never fired.
 fn basic_constraints_ca(der: &[u8]) -> bool {
     // OID 2.5.29.19, encoded as 06 03 55 1D 13.
     const OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1D, 0x13];
 
     let mut index = 0usize;
-    while index + OID.len() < der.len() {
+    while index + OID.len() <= der.len() {
         if der[index..index + OID.len()] == OID {
             let mut offset = index + OID.len();
 
-            // The extension may carry the "critical" flag.
-            if der.get(offset) == Some(&0x01) && der.get(offset + 1) == Some(&0x01) {
-                offset += 2;
+            // The extension may carry the "critical" flag, as a complete
+            // `BOOLEAN` element: tag, length and value.
+            if der.get(offset) == Some(&0x01) {
+                let mut probe = offset;
+                if read_tlv(der, &mut probe).is_some() {
+                    offset = probe;
+                }
             }
 
-            // The value of the extension is wrapped in an OCTET STRING.
-            if der.get(offset) == Some(&0x04) {
-                let content = offset + 2;
-                // SEQUENCE { BOOLEAN TRUE } → 30 03 01 01 FF.
-                if der.get(content + 2) == Some(&0x01) && der.get(content + 3) == Some(&0x01) {
-                    return der.get(content + 4) == Some(&0xFF);
+            // The value of the extension is wrapped in an OCTET STRING,
+            // whose content is `SEQUENCE { cA BOOLEAN DEFAULT FALSE,
+            // pathLenConstraint INTEGER OPTIONAL }`.
+            let mut probe = offset;
+            if let Some((0x04, start, end)) = read_tlv(der, &mut probe) {
+                let content = &der[start..end];
+                let mut inner = 0usize;
+                if let Some((0x30, sequence_start, sequence_end)) = read_tlv(content, &mut inner) {
+                    let sequence = &content[sequence_start..sequence_end];
+                    let mut field = 0usize;
+                    if let Some((0x01, value_start, value_end)) = read_tlv(sequence, &mut field) {
+                        // DER encodes TRUE as 0xFF; any non zero byte is
+                        // accepted here, the decision is a refusal.
+                        return value_end == value_start + 1 && sequence[value_start] != 0;
+                    }
                 }
+                // The extension is present and carries no boolean: `cA`
+                // defaults to FALSE.
+                return false;
             }
         }
         index += 1;
     }
     false
+}
+
+/// The validity window written in a DER certificate: `(notBefore, notAfter)`,
+/// as Unix timestamps.
+///
+/// This is what the certificate *says*, and it is the only thing the tool
+/// should ever announce. A validity computed on the side, and printed
+/// without reading the certificate back, is how a command came to announce
+/// an authority valid until the year 24461 while the certificate it had just
+/// written expired in 2036.
+pub(crate) fn declared_validity(der: &[u8]) -> Option<(i64, i64)> {
+    let info = parse_certificate(der)?;
+    Some((info.not_before, info.not_after))
+}
+
+/// The validity window written in a PEM encoded certificate.
+pub(crate) fn declared_validity_of_pem(pem: &str) -> Option<(i64, i64)> {
+    let der = CertificateDer::from_pem_slice(pem.as_bytes()).ok()?;
+    declared_validity(der.as_ref())
 }
 
 fn read_length(buf: &[u8], offset: &mut usize) -> Option<(usize, usize)> {
@@ -741,8 +894,9 @@ mod tests {
     #[test]
     fn default_configuration_has_no_error() {
         let mut config = Config::default();
-        config.server.file_dir = std::env::temp_dir().join("accesspq-test-incoming");
-        config.server.resume_dir = std::env::temp_dir().join("accesspq-test-resume");
+        let scratch = crate::util::unique_temp_dir("validate");
+        config.server.file_dir = scratch.join("incoming");
+        config.server.resume_dir = scratch.join("resume");
         let findings = validate(&config);
         assert!(is_acceptable(&findings), "unexpected errors: {findings:#?}");
     }
@@ -750,8 +904,9 @@ mod tests {
     #[test]
     fn missing_certificate_is_reported() {
         let mut config = Config::default();
-        config.server.file_dir = std::env::temp_dir().join("accesspq-test-incoming");
-        config.server.resume_dir = std::env::temp_dir().join("accesspq-test-resume");
+        let scratch = crate::util::unique_temp_dir("validate");
+        config.server.file_dir = scratch.join("incoming");
+        config.server.resume_dir = scratch.join("resume");
         config.tls.cert = Some("/nonexistent/cert.pem".into());
         config.tls.key = Some("/nonexistent/key.pem".into());
         let findings = validate(&config);
@@ -761,8 +916,9 @@ mod tests {
     #[test]
     fn wrong_alpn_is_an_error() {
         let mut config = Config::default();
-        config.server.file_dir = std::env::temp_dir().join("accesspq-test-incoming");
-        config.server.resume_dir = std::env::temp_dir().join("accesspq-test-resume");
+        let scratch = crate::util::unique_temp_dir("validate");
+        config.server.file_dir = scratch.join("incoming");
+        config.server.resume_dir = scratch.join("resume");
         config.tls.alpn = "http/1.1".into();
         let findings = validate(&config);
         assert!(findings.iter().any(|f| f.severity == Severity::Error));
@@ -771,8 +927,9 @@ mod tests {
     #[test]
     fn zero_rtt_without_restriction_warns() {
         let mut config = Config::default();
-        config.server.file_dir = std::env::temp_dir().join("accesspq-test-incoming");
-        config.server.resume_dir = std::env::temp_dir().join("accesspq-test-resume");
+        let scratch = crate::util::unique_temp_dir("validate");
+        config.server.file_dir = scratch.join("incoming");
+        config.server.resume_dir = scratch.join("resume");
         config.tls.enable_0rtt = true;
         config.tls.zero_rtt_idempotent_only = false;
         let findings = validate(&config);
@@ -785,12 +942,55 @@ mod tests {
 
     #[test]
     fn mtls_without_ca_is_an_error() {
+        // A provisioned node — one that holds a certificate — must be able
+        // to authenticate its clients: without an authority, the server
+        // would accept nobody, or worse, everybody.
         let mut config = Config::default();
-        config.server.file_dir = std::env::temp_dir().join("accesspq-test-incoming");
-        config.server.resume_dir = std::env::temp_dir().join("accesspq-test-resume");
+        let scratch = crate::util::unique_temp_dir("validate");
+        config.server.file_dir = scratch.join("incoming");
+        config.server.resume_dir = scratch.join("resume");
         config.tls.mtls = true;
+        config.tls.cert = Some("/nonexistent/cert.pem".into());
+        config.tls.key = Some("/nonexistent/key.pem".into());
         let findings = validate(&config);
-        assert!(findings.iter().any(|f| f.severity == Severity::Error));
+        assert!(
+            findings.iter().any(|f| f.severity == Severity::Error
+                && f.message.contains("Mutual TLS is enabled but no certificate authority")),
+            "unexpected findings: {findings:#?}"
+        );
+    }
+
+    #[test]
+    fn the_default_configuration_authenticates_its_clients() {
+        // The empty document stays usable — it reports a warning, not an
+        // error — but it already asks for mutual TLS.
+        let mut config = Config::default();
+        let scratch = crate::util::unique_temp_dir("validate");
+        config.server.file_dir = scratch.join("incoming");
+        config.server.resume_dir = scratch.join("resume");
+        assert!(config.tls.mtls);
+        let findings = validate(&config);
+        assert!(is_acceptable(&findings), "unexpected errors: {findings:#?}");
+        assert!(
+            findings.iter().any(|f| f.message.contains("Mutual TLS")),
+            "the state of the mutual TLS must be reported: {findings:#?}"
+        );
+    }
+
+    #[test]
+    fn disabling_the_mutual_tls_is_reported() {
+        let mut config = Config::default();
+        let scratch = crate::util::unique_temp_dir("validate");
+        config.server.file_dir = scratch.join("incoming");
+        config.server.resume_dir = scratch.join("resume");
+        config.tls.mtls = false;
+        let findings = validate(&config);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.severity == Severity::Warn && f.message.contains("Mutual TLS is disabled")),
+            "unexpected findings: {findings:#?}"
+        );
     }
 
     #[test]

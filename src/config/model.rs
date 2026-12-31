@@ -105,6 +105,17 @@ pub struct ServerConfig {
     pub compress: bool,
     /// Advertise the relay as an end-to-end encryption relay.
     pub e2ee_relay: bool,
+    /// Give every authenticated client its own directory under `file_dir`.
+    ///
+    /// Enabled by default: two clients that send a file with the same name
+    /// never share, and never overwrite, the same path.
+    pub isolate_clients: bool,
+    /// Refuse to overwrite a file that already exists.
+    ///
+    /// Enabled by default: a transfer never destroys data that is already
+    /// stored. A transfer that resumes the *same* file is not an
+    /// overwrite and is always accepted.
+    pub refuse_overwrite: bool,
 }
 
 /// `[tls]` section.
@@ -118,7 +129,21 @@ pub struct TlsConfig {
     /// ALPN token.
     pub alpn: String,
     /// Require a client certificate (mutual TLS).
+    ///
+    /// Enabled by default: a node that accepts files authenticates its
+    /// clients. Turning it off is an explicit downgrade, and the validator
+    /// reports it.
     pub mtls: bool,
+    /// Accept a client that presents no certificate even when `mtls` is on.
+    ///
+    /// Disabled by default. It only makes sense for a public read-only
+    /// service, and it removes the identity that isolates the files of the
+    /// clients from each other.
+    pub allow_unauthenticated_clients: bool,
+    /// Certificate presented by this node when it acts as a client.
+    pub client_cert: Option<PathBuf>,
+    /// Private key of [`TlsConfig::client_cert`].
+    pub client_key: Option<PathBuf>,
     /// Certificate authority used to validate the peer.
     pub ca: Option<PathBuf>,
     /// Require the post-quantum hybrid key exchange group.
@@ -249,6 +274,8 @@ impl Default for ServerConfig {
             resume_dir: PathBuf::from(crate::constants::RESUME_DIR),
             compress: true,
             e2ee_relay: false,
+            isolate_clients: true,
+            refuse_overwrite: true,
         }
     }
 }
@@ -259,7 +286,10 @@ impl Default for TlsConfig {
             cert: None,
             key: None,
             alpn: default_alpn(),
-            mtls: false,
+            mtls: true,
+            allow_unauthenticated_clients: false,
+            client_cert: None,
+            client_key: None,
             ca: None,
             require_pq: true,
             aead: default_aead(),
@@ -371,6 +401,8 @@ impl Config {
             &mut self.tls.cert,
             &mut self.tls.key,
             &mut self.tls.ca,
+            &mut self.tls.client_cert,
+            &mut self.tls.client_key,
             &mut self.client.ca,
             &mut self.logging.file,
             &mut self.audit.signing_key,
@@ -416,6 +448,18 @@ mod tests {
         assert!(config.tls.require_pq);
         assert!(!config.tls.enable_0rtt);
         assert_eq!(config.server.mtu, 1452);
+    }
+
+    #[test]
+    fn clients_are_authenticated_by_default() {
+        // The three defaults that stop an anonymous peer from destroying
+        // the data of somebody else: authenticate the clients, keep their
+        // files apart, and never overwrite what is already stored.
+        let config = Config::default();
+        assert!(config.tls.mtls, "mutual TLS must be on by default");
+        assert!(!config.tls.allow_unauthenticated_clients);
+        assert!(config.server.isolate_clients);
+        assert!(config.server.refuse_overwrite);
     }
 
     #[test]

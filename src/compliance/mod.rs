@@ -418,8 +418,9 @@ mod tests {
     #[test]
     fn the_report_covers_the_expected_controls() {
         let mut config = Config::default();
-        config.server.file_dir = std::env::temp_dir().join("accesspq-report-incoming");
-        config.server.resume_dir = std::env::temp_dir().join("accesspq-report-resume");
+        let scratch = crate::util::unique_temp_dir("compliance");
+        config.server.file_dir = scratch.join("incoming");
+        config.server.resume_dir = scratch.join("resume");
         let report = build(Framework::Rgpd, &config).unwrap();
         assert!(report.controls.len() >= 8);
         assert!(report.compliant_count() > 0);
@@ -428,8 +429,9 @@ mod tests {
     #[test]
     fn missing_measures_are_reported_as_improvements() {
         let mut config = Config::default();
-        config.server.file_dir = std::env::temp_dir().join("accesspq-report-incoming");
-        config.server.resume_dir = std::env::temp_dir().join("accesspq-report-resume");
+        let scratch = crate::util::unique_temp_dir("compliance");
+        config.server.file_dir = scratch.join("incoming");
+        config.server.resume_dir = scratch.join("resume");
         config.tls.require_pq = false;
         config.tls.mtls = false;
         config.audit.enabled = false;
@@ -441,8 +443,9 @@ mod tests {
     #[test]
     fn the_report_renders_as_text_and_pdf() {
         let mut config = Config::default();
-        config.server.file_dir = std::env::temp_dir().join("accesspq-report-incoming");
-        config.server.resume_dir = std::env::temp_dir().join("accesspq-report-resume");
+        let scratch = crate::util::unique_temp_dir("compliance");
+        config.server.file_dir = scratch.join("incoming");
+        config.server.resume_dir = scratch.join("resume");
         let report = build(Framework::Nist, &config).unwrap();
         let text = report.to_text();
         assert!(text.contains("NIST CSF 2.0"));

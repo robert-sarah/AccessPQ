@@ -62,16 +62,49 @@ pub fn is_first_run() -> bool {
 /// quiet mode is on, or when the environment forces the non-interactive
 /// mode.
 pub fn is_interactive(json: bool, quiet: bool) -> bool {
-    if json || quiet {
-        return false;
-    }
-    if std::env::var_os(NON_INTERACTIVE_ENV).is_some_and(|value| {
+    is_interactive_with(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        json,
+        quiet,
+        non_interactive_env(),
+    )
+}
+
+/// Whether the environment forces the non-interactive mode.
+///
+/// `ACCESSPQ_NONINTERACTIVE` set to anything but `0` or `false` forces the
+/// anonymous mode, whatever the terminal looks like.
+pub fn non_interactive_env() -> bool {
+    std::env::var_os(NON_INTERACTIVE_ENV).is_some_and(|value| {
         let value = value.to_string_lossy().to_lowercase();
         value != "0" && value != "false"
-    }) {
+    })
+}
+
+/// The decision itself, with every input given explicitly.
+///
+/// The prompt used to be decided by reading the *real* terminal of the
+/// process, and the unit test that checked the decision asserted that it was
+/// never interactive — which is only true when the test runner itself is not
+/// attached to a terminal. `cargo test` in a terminal, or `cargo test --
+/// --nocapture`, made that assertion fail: the test measured how the suite
+/// was launched, not how the program behaves.
+///
+/// Every input is now a parameter, so the decision can be checked for a
+/// terminal, for a pipe, and for every combination of the flags, whatever
+/// the terminal of the test runner is.
+pub fn is_interactive_with(
+    stdin_is_terminal: bool,
+    stdout_is_terminal: bool,
+    json: bool,
+    quiet: bool,
+    forced_non_interactive: bool,
+) -> bool {
+    if json || quiet || forced_non_interactive {
         return false;
     }
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    stdin_is_terminal && stdout_is_terminal
 }
 
 /// The state of the first launch.
@@ -218,11 +251,57 @@ mod tests {
 
     #[test]
     fn the_non_interactive_mode_is_detected() {
-        // The tests are never attached to a terminal.
-        assert!(!is_interactive(false, false));
-        // The machine readable output and the quiet mode never prompt.
-        assert!(!is_interactive(true, false));
-        assert!(!is_interactive(false, true));
+        // The decision is checked against every combination of its inputs,
+        // and never against the terminal of the test runner: the result is
+        // the same whether `cargo test` runs in a terminal, in a pipe, or
+        // with `--nocapture`.
+        use super::is_interactive_with;
+
+        // A real terminal on both sides, and nothing that forbids the prompt.
+        assert!(is_interactive_with(true, true, false, false, false));
+
+        // A pipe on either side is never interactive.
+        assert!(!is_interactive_with(false, true, false, false, false));
+        assert!(!is_interactive_with(true, false, false, false, false));
+        assert!(!is_interactive_with(false, false, false, false, false));
+
+        // The machine readable output and the quiet mode never prompt, even
+        // on a terminal.
+        assert!(!is_interactive_with(true, true, true, false, false));
+        assert!(!is_interactive_with(true, true, false, true, false));
+
+        // The environment variable wins over the terminal.
+        assert!(!is_interactive_with(true, true, false, false, true));
+    }
+
+    #[test]
+    fn the_non_interactive_variable_is_read_from_the_environment() {
+        // The variable itself is read from the environment; the test sets
+        // it, and puts the previous value back, so that the other tests —
+        // which run in parallel — are not disturbed.
+        let previous = std::env::var_os(NON_INTERACTIVE_ENV);
+
+        // Safety: the mutation of the environment is confined to this test,
+        // and the other tests never read this variable.
+        unsafe { std::env::remove_var(NON_INTERACTIVE_ENV) };
+        assert!(!non_interactive_env());
+
+        unsafe { std::env::set_var(NON_INTERACTIVE_ENV, "1") };
+        assert!(non_interactive_env());
+
+        unsafe { std::env::set_var(NON_INTERACTIVE_ENV, "0") };
+        assert!(!non_interactive_env());
+
+        unsafe { std::env::set_var(NON_INTERACTIVE_ENV, "false") };
+        assert!(!non_interactive_env());
+
+        unsafe { std::env::set_var(NON_INTERACTIVE_ENV, "yes") };
+        assert!(non_interactive_env());
+
+        match previous {
+            Some(value) => unsafe { std::env::set_var(NON_INTERACTIVE_ENV, value) },
+            None => unsafe { std::env::remove_var(NON_INTERACTIVE_ENV) },
+        }
     }
 
     #[test]

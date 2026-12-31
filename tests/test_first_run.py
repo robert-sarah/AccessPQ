@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -18,19 +19,31 @@ from accesspq.binary import Binary
 from conftest import Deployment
 
 
-def test_first_run_non_tty_silent(binary: Binary, home: Path):
-    """A pipe never triggers a prompt: the tool works in anonymous mode."""
+def launch(binary: Binary, home: Path, *args: str, **kwargs) -> subprocess.CompletedProcess:
+    """Run the binary with a *explicitly* non terminal environment.
+
+    Every stream is closed or piped on purpose, and the variable that forces
+    the non-interactive mode is removed from the environment. The result of
+    the tests below therefore never depends on how `pytest` itself was
+    launched — from a terminal, from a pipe, or from a continuous
+    integration runner.
+    """
     environment = dict(os.environ)
     environment["HOME"] = str(home)
+    environment.pop("ACCESSPQ_NONINTERACTIVE", None)
+    kwargs.setdefault("capture_output", True)
+    kwargs.setdefault("text", True)
+    kwargs.setdefault("timeout", 60)
+    # `input` and `stdin` cannot both be given: a test that feeds the program
+    # wants a pipe, not the void.
+    if "input" not in kwargs:
+        kwargs.setdefault("stdin", subprocess.DEVNULL)
+    return subprocess.run([str(binary.path), *args], env=environment, **kwargs)
 
-    completed = subprocess.run(
-        [str(binary.path)],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env=environment,
-        input="",
-    )
+
+def test_first_run_non_tty_silent(binary: Binary, home: Path):
+    """A pipe never triggers a prompt: the tool works in anonymous mode."""
+    completed = launch(binary, home, input="")
     assert completed.returncode == 0, completed.stderr
     assert "Create an identity now?" not in completed.stdout
     assert "Create an identity now?" not in completed.stderr
@@ -78,22 +91,78 @@ def test_first_run_json_silent(binary: Binary, home: Path):
 def test_the_non_interactive_variable_forces_the_silence(
     binary: Binary, home: Path
 ):
-    """The environment variable forces the anonymous mode."""
-    environment = dict(os.environ)
-    environment["HOME"] = str(home)
-    environment["ACCESSPQ_NONINTERACTIVE"] = "1"
+    """The environment variable forces the anonymous mode.
 
-    completed = subprocess.run(
-        [str(binary.path)],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env=environment,
-        input="y\nalice\n",
+    The test used to pipe the answers on the standard input while the output
+    was *already* a pipe: the program was non interactive because of the
+    terminal, not because of the variable, and the test passed whatever the
+    variable did. The program is now attached to a real pseudo terminal, so
+    that the only thing that can silence the prompt is the variable itself —
+    and the test is the same however the suite is launched.
+    """
+    import pty
+    import select
+
+    def run_on_a_terminal(variable: str | None) -> str:
+        """Run the binary attached to a pseudo terminal, and return its output."""
+        environment = dict(os.environ)
+        environment["HOME"] = str(home)
+        environment.pop("ACCESSPQ_NONINTERACTIVE", None)
+        if variable is not None:
+            environment["ACCESSPQ_NONINTERACTIVE"] = variable
+
+        controller, terminal = pty.openpty()
+        try:
+            process = subprocess.Popen(
+                [str(binary.path)],
+                stdin=terminal,
+                stdout=terminal,
+                stderr=terminal,
+                env=environment,
+                close_fds=True,
+            )
+        finally:
+            os.close(terminal)
+
+        output = b""
+        try:
+            # The answer to the prompt, in case the program asks for one.
+            os.write(controller, b"n\n")
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                ready, _, _ = select.select([controller], [], [], 0.2)
+                if ready:
+                    try:
+                        chunk = os.read(controller, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    output += chunk
+                elif process.poll() is not None:
+                    break
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        finally:
+            os.close(controller)
+        return output.decode("utf-8", "replace")
+
+    # On a terminal, without the variable, the first launch offers to create
+    # an identity: this is what proves the pseudo terminal is real.
+    interactive = run_on_a_terminal(None)
+    assert "Create an identity now?" in interactive, (
+        "the pseudo terminal is not recognised as a terminal; the rest of this "
+        f"test would prove nothing. output was: {interactive!r}"
     )
-    assert completed.returncode == 0, completed.stderr
-    assert "Create an identity now?" not in completed.stdout
-    # No identity was created: the answer was not read.
+
+    # With the variable, the same terminal stays silent.
+    forced = run_on_a_terminal("1")
+    assert "Create an identity now?" not in forced, forced
+
+    # No identity was created: the answer was never read.
     assert not (home / ".accesspq" / "identities" / "alice.identity").exists()
 
 

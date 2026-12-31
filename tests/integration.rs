@@ -23,10 +23,14 @@ use accesspq::transport::tls::TlsOptions;
 struct TestServer {
     address: SocketAddr,
     ca: PathBuf,
+    root: PathBuf,
     directory: tempfile::TempDir,
     server: Arc<Server>,
     handle: tokio::task::JoinHandle<Result<()>>,
 }
+
+/// The common name of the certificate the test clients present.
+const CLIENT_NAME: &str = "client.test";
 
 impl TestServer {
     /// Start a server on an ephemeral loopback port.
@@ -42,6 +46,17 @@ impl TestServer {
             KeyType::P256,
         )
         .expect("the certificate is issued");
+        // The clients are authenticated by default: the deployment issues a
+        // client certificate, and the server requires one. The Rust suite
+        // therefore exercises the same configuration as a real node.
+        pki.issue_for(
+            CLIENT_NAME,
+            365,
+            &[CLIENT_NAME.to_string()],
+            KeyType::P256,
+            accesspq::pki::Usage::Client,
+        )
+        .expect("the client certificate is issued");
 
         let root = directory.path().join("pki");
         let settings = ServerSettings {
@@ -51,6 +66,7 @@ impl TestServer {
                 key: Some(root.join("certs/server.test.key")),
                 ca: Some(root.join("ca.crt")),
                 require_pq: true,
+                mtls: true,
                 alpn: vec![b"accesspq".to_vec()],
                 ..TlsOptions::new()
             },
@@ -70,6 +86,7 @@ impl TestServer {
         TestServer {
             address,
             ca: root.join("ca.crt"),
+            root,
             directory,
             server,
             handle,
@@ -82,7 +99,10 @@ impl TestServer {
             server_name: "localhost".to_string(),
             tls: TlsOptions {
                 ca: Some(self.ca.clone()),
+                client_cert: Some(self.root.join(format!("certs/{CLIENT_NAME}.crt"))),
+                client_key: Some(self.root.join(format!("certs/{CLIENT_NAME}.key"))),
                 require_pq: true,
+                mtls: true,
                 alpn: vec![b"accesspq".to_vec()],
                 ..TlsOptions::new()
             },
@@ -92,8 +112,19 @@ impl TestServer {
     }
 
     /// The directory where the received files are written.
+    ///
+    /// The server isolates the clients from each other: the files sent by
+    /// this client land in a directory named after the common name of its
+    /// certificate, under `incoming`.
     fn incoming(&self) -> PathBuf {
         self.directory.path().join("incoming")
+    }
+
+    /// The directory where the files *of this client* are written.
+    fn client_incoming(&self) -> PathBuf {
+        let path = self.incoming().join(CLIENT_NAME);
+        std::fs::create_dir_all(&path).expect("the directory of the client is created");
+        path
     }
 }
 
@@ -144,7 +175,7 @@ async fn a_file_is_transferred_and_verified() {
     assert!(result.hash_verified, "the global hash must be verified");
 
     // The received file is byte for byte identical.
-    let received = server.incoming().join("source.bin");
+    let received = server.client_incoming().join("source.bin");
     assert_eq!(std::fs::read(&received).unwrap(), data);
     client.close();
 }
@@ -166,7 +197,7 @@ async fn a_large_file_is_transferred_over_several_streams() {
     assert!(result.hash_verified);
     assert_eq!(result.bytes as usize, data.len());
     assert_eq!(
-        std::fs::read(server.incoming().join("large.bin")).unwrap(),
+        std::fs::read(server.client_incoming().join("large.bin")).unwrap(),
         data
     );
     client.close();
@@ -178,7 +209,7 @@ async fn a_file_is_downloaded_and_verified() {
     let source = server.directory.path().join("download.bin");
     let data = write_file(&source, 256 * 1024);
     // The file must already be on the server side.
-    std::fs::copy(&source, server.incoming().join("download.bin")).unwrap();
+    std::fs::copy(&source, server.client_incoming().join("download.bin")).unwrap();
 
     let mut client = Client::connect(server.address, &server.client_settings())
         .await
@@ -406,13 +437,71 @@ async fn many_transfers_run_in_parallel_without_a_race() {
         task.await.expect("the task does not panic");
     }
 
-    // Every file arrived, and every one of them is complete.
+    // Every file arrived, and every one of them is complete. They all
+    // belong to the same client, so they all live in its directory.
     let mut total = 0usize;
-    for entry in std::fs::read_dir(server.incoming()).unwrap() {
+    for entry in std::fs::read_dir(server.client_incoming()).unwrap() {
         let entry = entry.unwrap();
         total += entry.metadata().unwrap().len() as usize;
     }
     assert_eq!(total, 6 * 128 * 1024);
+}
+
+#[tokio::test]
+async fn an_anonymous_client_is_refused() {
+    // The heart of the report: a peer that presents no certificate must not
+    // reach the service. It used to be able to connect, and to replace the
+    // files of the others.
+    let server = TestServer::start().await;
+
+    let mut anonymous = server.client_settings();
+    anonymous.tls.client_cert = None;
+    anonymous.tls.client_key = None;
+
+    let outcome = Client::connect(server.address, &anonymous).await;
+    assert!(
+        outcome.is_err(),
+        "a client without a certificate must be refused"
+    );
+}
+
+#[tokio::test]
+async fn an_upload_never_overwrites_a_stored_file() {
+    let server = TestServer::start().await;
+    let source = server.directory.path().join("report.txt");
+    std::fs::write(&source, b"the original report").unwrap();
+
+    let mut client = Client::connect(server.address, &server.client_settings())
+        .await
+        .expect("the connection succeeds");
+    client
+        .upload(&source, 16 * 1024, false, 1, false)
+        .await
+        .expect("the first upload succeeds");
+
+    let stored = server.client_incoming().join("report.txt");
+    assert_eq!(std::fs::read(&stored).unwrap(), b"the original report");
+
+    // Another file, with the same name and a different content.
+    let elsewhere = server.directory.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let replacement = elsewhere.join("report.txt");
+    std::fs::write(&replacement, b"REPLACED BY AN ANONYMOUS PEER").unwrap();
+
+    let outcome = client.upload(&replacement, 16 * 1024, false, 1, false).await;
+    assert!(
+        outcome.is_err(),
+        "the server must refuse to overwrite a stored file"
+    );
+    let message = outcome.unwrap_err().to_string();
+    assert!(
+        message.contains("already exists") || message.contains("overwrite"),
+        "the refusal must say why: {message}"
+    );
+
+    // The stored file is untouched.
+    assert_eq!(std::fs::read(&stored).unwrap(), b"the original report");
+    client.close();
 }
 
 #[tokio::test]

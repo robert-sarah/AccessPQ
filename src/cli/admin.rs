@@ -126,12 +126,37 @@ pub fn inspect(args: InspectArgs, config: &Config, json: bool) -> Result<i32> {
                 None => crate::pki::Pki::default_location()?,
             };
             let index = pki.index()?;
+            // The validity of the authority is read from the certificate of
+            // the authority, never recomputed from the index: the certificate
+            // is what the peers check, and the only date worth printing.
+            let validity = pki.authority_validity().ok();
+            let expired = pki.authority_has_expired().unwrap_or(false);
             crate::cli::output(json, &index, |value| {
                 println!("authority       : {}", value.ca.name);
                 println!("key type        : {}", value.ca.key_type);
                 println!("fingerprint     : {}", value.ca.fingerprint);
                 println!("created         : {}", value.ca.created_at);
+                match validity {
+                    Some((not_before, not_after)) => {
+                        println!(
+                            "valid from      : {}",
+                            crate::util::format_rfc3339(not_before)
+                        );
+                        println!(
+                            "valid until     : {}{}",
+                            crate::util::format_rfc3339(not_after),
+                            if expired { "  (EXPIRED)" } else { "" }
+                        );
+                    }
+                    None => println!("valid until     : unknown (the certificate is unreadable)"),
+                }
                 println!("certificates    : {}", value.certificates.len());
+                if expired {
+                    println!(
+                        "warning         : the certificate of the authority has expired; the \
+                         certificates it issued are no longer accepted"
+                    );
+                }
             });
             Ok(0)
         }
@@ -380,6 +405,19 @@ pub enum AuditAction {
         /// Path of the audit trail.
         #[arg(short, long)]
         file: Option<PathBuf>,
+        /// Verify the chain only, and accept a trail that carries no anchor.
+        ///
+        /// Without it, a trail whose anchor is missing is refused: the chain
+        /// alone cannot tell a complete trail from a truncated one.
+        #[arg(long)]
+        allow_unanchored: bool,
+        /// The number of records the trail must hold.
+        ///
+        /// Use it when the length of the trail is published somewhere else,
+        /// in a monitoring system for example: a trail that holds another
+        /// number of records is refused.
+        #[arg(long, value_name = "N")]
+        expect_records: Option<u64>,
     },
     /// Show the last records of the trail.
     Show {
@@ -407,12 +445,20 @@ pub struct AuditVerification {
     pub valid: bool,
     /// The path of the trail.
     pub path: String,
+    /// Whether the trail carries a signed anchor.
+    pub anchored: bool,
+    /// Whether the completeness of the trail was established.
+    pub complete: bool,
+    /// The number of records the anchor states, when there is one.
+    pub expected_records: Option<u64>,
+    /// The reason of the failure, when the trail did not verify.
+    pub error: Option<String>,
 }
 
 /// Inspect the audit trail.
 pub fn audit(args: AuditArgs, config: &Config, json: bool) -> Result<i32> {
     let (trail, key_path) = match &args.action {
-        AuditAction::Verify { file }
+        AuditAction::Verify { file, .. }
         | AuditAction::Show { file, .. }
         | AuditAction::Rotate { file } => (
             file.clone().unwrap_or_else(|| default_trail(config)),
@@ -425,7 +471,11 @@ pub fn audit(args: AuditArgs, config: &Config, json: bool) -> Result<i32> {
     };
 
     match args.action {
-        AuditAction::Verify { .. } => {
+        AuditAction::Verify {
+            allow_unanchored,
+            expect_records,
+            ..
+        } => {
             // The trail is verified against the key of the day and, for
             // the records that were signed before the rotations, against
             // the retired keys of the keyring.
@@ -434,19 +484,61 @@ pub fn audit(args: AuditArgs, config: &Config, json: bool) -> Result<i32> {
             keys.extend(crate::audit::log::load_keyring(
                 &crate::audit::log::keyring_path(&key_path),
             )?);
-            let records = crate::audit::log::verify(&trail, &keys)?;
-            let result = AuditVerification {
-                records,
-                valid: records > 0,
-                path: trail.display().to_string(),
+
+            // A trail that fails the verification is reported as INVALID,
+            // with the reason, instead of being reported as an error of the
+            // command: the answer of the tool must be "this trail is not
+            // intact", not "something went wrong".
+            let options = crate::audit::log::VerifyOptions {
+                allow_unanchored,
+                expect_records,
+            };
+            let outcome = crate::audit::log::verify_report(&trail, &keys, options);
+            let result = match outcome {
+                Ok(report) => AuditVerification {
+                    records: report.records,
+                    valid: report.records > 0 && (report.complete || allow_unanchored),
+                    path: trail.display().to_string(),
+                    anchored: report.anchored,
+                    complete: report.complete,
+                    expected_records: report.expected_records,
+                    error: None,
+                },
+                Err(error) => AuditVerification {
+                    records: crate::audit::log::read_records(&trail)
+                        .map(|records| records.len())
+                        .unwrap_or(0),
+                    valid: false,
+                    path: trail.display().to_string(),
+                    anchored: crate::audit::log::anchor_path(&trail).exists(),
+                    complete: false,
+                    expected_records: None,
+                    error: Some(error.to_string()),
+                },
             };
             crate::cli::output(json, &result, |value| {
                 println!("trail           : {}", value.path);
                 println!("records         : {}", value.records);
                 println!(
+                    "anchor          : {}",
+                    match (value.anchored, value.expected_records) {
+                        (true, Some(expected)) => format!("{expected} record(s) announced"),
+                        (true, None) => "present".to_string(),
+                        (false, _) => "MISSING — the length of the trail cannot be proven".to_string(),
+                    }
+                );
+                println!(
                     "status          : {}",
                     if value.valid { "valid" } else { "INVALID" }
                 );
+                if let Some(error) = &value.error {
+                    println!("reason          : {error}");
+                } else if !value.complete {
+                    println!(
+                        "warning         : the chain is valid, but the completeness of the trail \
+                         was not established"
+                    );
+                }
             });
             Ok(if result.valid { 0 } else { 1 })
         }

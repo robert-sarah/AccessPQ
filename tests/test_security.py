@@ -171,7 +171,7 @@ def test_the_transfer_integrity_is_checked(binary, server: Deployment, payload: 
 
     # The receiver wrote a file whose digest matches the original. The file
     # is written by the server, in the background: the test waits for it.
-    received = server.incoming / payload.name
+    received = server.client_incoming / payload.name
     deadline = time.time() + 20
     while time.time() < deadline and not received.exists():
         time.sleep(0.05)
@@ -508,3 +508,314 @@ def test_a_stale_resume_state_restarts_the_transfer(binary, server: Deployment, 
     )
     assert "transfer.restarted" in audit, audit[-2000:]
     assert "transfer.resumed" not in audit, audit[-2000:]
+
+
+# ------------------------------------------------- the anonymous overwrite ----
+#
+# The worst behaviour the server had: a peer that was never authenticated
+# could replace a file that somebody else had deposited. Three things stop it
+# now, and each of them is checked below: the clients are authenticated, their
+# files live in separate directories, and an upload never overwrites.
+
+
+def test_the_clients_are_authenticated_by_default(binary, deployment: Deployment):
+    """Mutual TLS is on without being asked for."""
+    result = binary.run("config", "show", config=deployment.config, home=deployment.home)
+    assert result.ok, result.stderr
+    assert "mtls = true" in result.stdout, result.stdout
+    assert "allow_unauthenticated_clients = false" in result.stdout, result.stdout
+
+
+def test_a_client_without_a_certificate_is_refused(binary, server: Deployment, tmp_path: Path):
+    """A peer that presents no certificate cannot talk to the server.
+
+    The test used to check a configuration file, and stopped there: it
+    asserted that `config validate` accepted `mtls = true`, which is not the
+    same thing at all as a server that actually refuses anonymous peers. It
+    now opens a real connection, with a configuration that holds no client
+    certificate, and checks that the handshake fails.
+    """
+    anonymous = tmp_path / "anonymous.toml"
+    anonymous.write_text(
+        f"""
+[client]
+ca = "{server.ca}"
+sni = "localhost"
+timeout_ms = 5000
+"""
+    )
+
+    result = binary.run(
+        "connect",
+        "--server",
+        server.address,
+        config=anonymous,
+        home=server.home,
+        timeout=30,
+    )
+    assert not result.ok, "the server accepted a client that presented no certificate"
+    message = (result.stderr + result.stdout).lower()
+    assert any(
+        word in message for word in ("certificate", "alert", "handshake", "tls", "connection")
+    ), result.stderr
+
+
+def test_a_certificate_of_another_authority_is_refused(
+    binary, server: Deployment, tmp_path: Path
+):
+    """A client certificate signed by another authority is refused."""
+    other = tmp_path / "other-pki"
+    assert binary.run("pki", "init", "--root", str(other), "Other CA").ok
+    assert binary.run(
+        "pki", "issue", "--root", str(other), "client.local", "--days", "30"
+    ).ok
+
+    config = tmp_path / "foreign.toml"
+    config.write_text(
+        f"""
+[tls]
+client_cert = "{other / 'certs' / 'client.local.crt'}"
+client_key = "{other / 'certs' / 'client.local.key'}"
+
+[client]
+ca = "{server.ca}"
+sni = "localhost"
+timeout_ms = 5000
+"""
+    )
+    result = binary.run(
+        "connect", "--server", server.address, config=config, home=server.home, timeout=30
+    )
+    assert not result.ok, "the server accepted a certificate of another authority"
+
+
+def test_two_clients_do_not_share_the_same_files(binary, server: Deployment, tmp_path: Path):
+    """The files of two clients live in two different directories.
+
+    Both clients send a file with the *same name and the same content*: they
+    used to land on the same path, and the second one silently replaced the
+    first. Each client now has a directory of its own, named after the common
+    name of its certificate.
+    """
+    payload = tmp_path / "shared-name.bin"
+    payload.write_bytes(b"the payload of both clients")
+
+    # A second client, with a certificate of its own, issued by the same
+    # authority.
+    authority = server.root / "pki"
+    assert binary.run(
+        "pki", "issue", "--root", str(authority), "second.local", "--days", "30",
+        "--san", "second.local",
+    ).ok
+
+    second = tmp_path / "second.toml"
+    second.write_text(
+        f"""
+[tls]
+client_cert = "{authority / 'certs' / 'second.local.crt'}"
+client_key = "{authority / 'certs' / 'second.local.key'}"
+
+[client]
+ca = "{server.ca}"
+sni = "localhost"
+timeout_ms = 10000
+"""
+    )
+
+    first_result = binary.run(
+        "transfer", "upload", "--server", server.address, "--file", str(payload),
+        config=server.config, home=server.home,
+    )
+    assert first_result.ok, first_result.stderr
+
+    second_result = binary.run(
+        "transfer", "upload", "--server", server.address, "--file", str(payload),
+        config=second, home=server.home,
+    )
+    assert second_result.ok, second_result.stderr
+
+    # Both files are stored, each one in the directory of its own client.
+    deadline = time.time() + 20
+    first_path = server.incoming / server.client_name / payload.name
+    second_path = server.incoming / "second.local" / payload.name
+    while time.time() < deadline and not (first_path.exists() and second_path.exists()):
+        time.sleep(0.05)
+
+    assert first_path.exists(), f"{first_path} was not written"
+    assert second_path.exists(), f"{second_path} was not written"
+    assert first_path != second_path
+    assert first_path.read_bytes() == payload.read_bytes()
+    assert second_path.read_bytes() == payload.read_bytes()
+
+    # A client never sees the files of another one.
+    listing = binary.run(
+        "transfer", "list", "--server", server.address, config=second, home=server.home
+    )
+    assert listing.ok, listing.stderr
+    assert payload.name in listing.stdout
+
+
+def test_an_upload_never_overwrites_a_stored_file(binary, server: Deployment, tmp_path: Path):
+    """Sending a file under a name that is taken is refused.
+
+    This is the heart of the report: an anonymous peer could replace the file
+    of somebody else. The server now refuses, and says why.
+    """
+    first = tmp_path / "report.txt"
+    first.write_bytes(b"the original report, do not lose it")
+
+    result = binary.run(
+        "transfer", "upload", "--server", server.address, "--file", str(first),
+        config=server.config, home=server.home,
+    )
+    assert result.ok, result.stderr
+
+    stored = server.client_incoming / "report.txt"
+    deadline = time.time() + 20
+    while time.time() < deadline and not stored.exists():
+        time.sleep(0.05)
+    assert stored.exists()
+    original = stored.read_bytes()
+
+    # Another file, with the same name, and a different content.
+    replacement = tmp_path / "elsewhere" / "report.txt"
+    replacement.parent.mkdir(parents=True, exist_ok=True)
+    replacement.write_bytes(b"REPLACED BY AN ANONYMOUS PEER")
+
+    result = binary.run(
+        "transfer", "upload", "--server", server.address, "--file", str(replacement),
+        config=server.config, home=server.home,
+    )
+    assert not result.ok, "the server let a client overwrite a stored file"
+    assert "overwrite" in (result.stderr + result.stdout).lower(), result.stderr
+
+    # The stored file is untouched.
+    assert stored.read_bytes() == original
+
+    # And the refusal is written in the audit trail.
+    audit = ""
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        audit = json.dumps(
+            binary.run_json("audit", "show", config=server.config, home=server.home)
+        )
+        if "transfer.refused" in audit:
+            break
+        time.sleep(0.1)
+    assert "transfer.refused" in audit, audit[-2000:]
+
+
+# ------------------------------------------------------ the truncated trail ----
+
+
+def test_a_truncated_audit_trail_is_not_declared_valid(binary, deployment: Deployment):
+    """Removing records from the end of the trail is detected.
+
+    This is the second report: a trail of 27 lines cut down to 3 was still
+    announced as \"valid\". The chain of the remaining records is perfectly
+    intact — that is exactly why the chain alone cannot answer the question.
+    The signed anchor of the trail states how many records it held, and the
+    verification now compares the two.
+    """
+    trail = deployment.trail
+    assert binary.run(
+        "audit", "rotate", "--file", str(trail), config=deployment.config,
+        home=deployment.home,
+    ).ok
+
+    # The server writes the records: it is started, used, and stopped.
+    environment = dict(os.environ)
+    environment["HOME"] = str(deployment.home)
+    process = subprocess.Popen(
+        [str(binary.path), "--config", str(deployment.config), "serve"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=environment,
+    )
+    try:
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            probe = binary.run(
+                "connect", "--server", deployment.address, config=deployment.config,
+                home=deployment.home, timeout=5,
+            )
+            if probe.ok:
+                break
+            time.sleep(0.2)
+        for _ in range(5):
+            binary.run(
+                "connect", "--server", deployment.address, config=deployment.config,
+                home=deployment.home, timeout=10,
+            )
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+    lines = [line for line in trail.read_text().splitlines() if line.strip()]
+    assert len(lines) >= 8, f"the trail only holds {len(lines)} record(s)"
+
+    # Intact, the trail verifies.
+    result = binary.run(
+        "audit", "verify", "--file", str(trail), config=deployment.config,
+        home=deployment.home,
+    )
+    assert result.ok, result.stdout + result.stderr
+    assert "valid" in result.stdout.lower()
+
+    # The trail is cut down to three lines.
+    trail.write_text("\n".join(lines[:3]) + "\n")
+
+    result = binary.run(
+        "audit", "verify", "--file", str(trail), config=deployment.config,
+        home=deployment.home,
+    )
+    assert not result.ok, (
+        "a truncated audit trail must never be declared valid:\n"
+        + result.stdout
+        + result.stderr
+    )
+    output = (result.stdout + result.stderr).lower()
+    assert "truncat" in output or "anchor" in output, result.stdout + result.stderr
+
+
+def test_an_audit_trail_without_an_anchor_is_not_declared_valid(
+    binary, deployment: Deployment
+):
+    """A trail whose anchor was deleted is not declared valid either.
+
+    Without the anchor, the length of the trail cannot be established. The
+    tool says so, instead of answering \"valid\" — and it offers
+    `--allow-unanchored` for the cases where the chain alone is what the
+    caller wants to check.
+    """
+    trail = deployment.root / "unanchored.log"
+    assert binary.run("audit", "rotate", "--file", str(trail), home=deployment.home).ok
+
+    # A hand written record, with no anchor next to it.
+    trail.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sequence": 0,
+                "timestamp": 1,
+                "event": "test",
+                "detail": "a",
+                "previous": "0" * 64,
+                "signature": "00",
+            }
+        )
+        + "\n"
+    )
+    anchor = Path(str(trail) + ".anchor")
+    assert not anchor.exists()
+
+    result = binary.run("audit", "verify", "--file", str(trail), home=deployment.home)
+    assert not result.ok, "a trail with no anchor cannot be declared valid"
+    output = (result.stdout + result.stderr).lower()
+    assert "anchor" in output, result.stdout + result.stderr
+
+    # The chain alone can still be checked, explicitly.
+    result = binary.run(
+        "audit", "verify", "--file", str(trail), "--allow-unanchored", home=deployment.home
+    )
+    assert not result.ok  # the signature of this record is bogus

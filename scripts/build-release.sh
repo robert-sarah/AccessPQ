@@ -17,7 +17,10 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 DIST=${DIST:-$ROOT/dist}
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-/opt/at}
+# The build directory used to default to `/opt/at`, a path that only exists on
+# the machine this script was written on. It is now inside the source tree,
+# and it can still be moved with `CARGO_TARGET_DIR`.
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}
 export RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}
 export CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}
 

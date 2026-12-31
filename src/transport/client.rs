@@ -111,6 +111,17 @@ pub fn transfer_id(name: &str, size: u64, hash: &str) -> uuid::Uuid {
     uuid::Uuid::new_v5(&TRANSFER_NAMESPACE, &material)
 }
 
+/// What the server said when it accepted the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    /// Version of the protocol the server speaks.
+    pub version: String,
+    /// The identity the server read in the certificate of this client.
+    pub client: Option<String>,
+    /// Whether the server authenticated this client with a certificate.
+    pub authenticated: bool,
+}
+
 /// A connected AccessPQ client.
 pub struct Client {
     connection: Connection,
@@ -119,6 +130,8 @@ pub struct Client {
     control_send: SendStream,
     inbound: mpsc::Receiver<ServerMessage>,
     next_seq: u32,
+    /// The welcome the server sent when it accepted the session.
+    session: Option<SessionInfo>,
 }
 
 impl Client {
@@ -197,14 +210,66 @@ impl Client {
             }
         });
 
-        Ok(Client {
+        let mut client = Client {
             connection,
             endpoint,
             keys,
             control_send,
             inbound,
             next_seq: 1,
-        })
+            session: None,
+        };
+
+        // The connection is only established once the server said so.
+        //
+        // In TLS 1.3 the *client* considers the handshake complete as soon as
+        // it has sent its own `Finished`. When the server then refuses the
+        // certificate of the client — which is exactly what mutual TLS does
+        // to a peer that presents none — the client already believes it is
+        // connected, and reports a success that never happened. The server
+        // therefore opens the session with a `welcome` message, and the
+        // client waits for it: no welcome, no connection.
+        let welcome = tokio::time::timeout(settings.timeout, client.inbound.recv()).await;
+        match welcome {
+            Ok(Some(ServerMessage::Control(ControlMessage::Welcome {
+                version,
+                client: identity,
+                authenticated,
+            }))) => {
+                client.session = Some(SessionInfo {
+                    version,
+                    client: identity,
+                    authenticated,
+                });
+            }
+            Ok(Some(ServerMessage::Control(ControlMessage::Error { code, message }))) => {
+                return Err(Error::security(format!(
+                    "the server refused the session ({code}): {message}"
+                )));
+            }
+            Ok(Some(_)) | Ok(None) => {
+                return Err(Error::security(
+                    "the server closed the connection before accepting the session: check that \
+                     it accepts your certificate (mutual TLS is on by default)"
+                        .to_string(),
+                ));
+            }
+            Err(_) => {
+                return Err(Error::transport(
+                    "the server completed the handshake but never accepted the session: the \
+                     connection was refused, most likely because the client presented no valid \
+                     certificate"
+                        .to_string(),
+                ));
+            }
+        }
+
+        Ok(client)
+    }
+
+    /// What the server said when it accepted the session.
+    pub fn session(&self) -> Option<&SessionInfo> {
+        self.session.as_ref()
     }
 
     /// The address of the peer.

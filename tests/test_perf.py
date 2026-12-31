@@ -46,12 +46,20 @@ def test_the_connection_setup_is_fast(binary, server: Deployment):
 
 
 def test_the_transfer_reaches_a_reasonable_throughput(binary, server: Deployment, tmp_path: Path):
-    """A file of 8 MiB is transferred at a reasonable speed."""
-    payload = tmp_path / "large.bin"
-    payload.write_bytes(os.urandom(8 * 1024 * 1024))
+    """A file of 8 MiB is transferred at a reasonable speed.
 
+    The server refuses to overwrite a file that is already stored, so every
+    round sends a file of its own — same size, different name and different
+    content. The measurement is the same, and the refusal is not mistaken
+    for a slow transfer.
+    """
     durations = []
-    for _ in range(ITERATIONS):
+    size = 0
+    for index in range(ITERATIONS):
+        payload = tmp_path / f"large-{index}.bin"
+        payload.write_bytes(os.urandom(8 * 1024 * 1024))
+        size = payload.stat().st_size
+
         started = time.perf_counter()
         result = binary.run(
             "transfer",
@@ -68,7 +76,7 @@ def test_the_transfer_reaches_a_reasonable_throughput(binary, server: Deployment
         assert result.ok, result.stderr
 
     median = statistics.median(durations)
-    throughput = payload.stat().st_size / median
+    throughput = size / median
     assert throughput > MINIMUM_THROUGHPUT, (
         f"the median throughput was {throughput / 1024 / 1024:.2f} MiB/s"
     )
@@ -117,12 +125,16 @@ def test_the_handshake_is_post_quantum(binary, server: Deployment):
 
 
 @pytest.mark.slow
-def test_the_quic_packets_are_encrypted(binary, server: Deployment):
+def test_the_quic_packets_are_encrypted(binary, server: Deployment, needs_packet_capture):
     """The packets that travel on the wire are protected.
 
     The capture is done with scapy: the first byte of the QUIC long header
     is randomised by the header protection, and the payload never holds the
     clear text of the messages.
+
+    The test needs scapy *and* the right to capture on the loopback. The
+    fixture skips it, with the reason, when either is missing: it used to
+    fail on `assert captured`, which reads like a bug of the transport.
     """
     scapy_all = pytest.importorskip("scapy.all")
     from scapy.all import AsyncSniffer, UDP

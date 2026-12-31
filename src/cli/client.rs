@@ -55,6 +55,16 @@ pub struct ConnectResult {
     pub bytes_received: u64,
     /// Whether the server acknowledged the probe.
     pub acknowledged: bool,
+    /// Whether the server accepted the session.
+    ///
+    /// The handshake of TLS 1.3 succeeds on the client side before the
+    /// server has looked at the client certificate: a connection is only a
+    /// connection once the server said so.
+    pub session_accepted: bool,
+    /// The identity the server read in the certificate of this client.
+    pub client_identity: Option<String>,
+    /// Whether the server authenticated this client.
+    pub authenticated: bool,
 }
 
 /// Build the client settings from the configuration.
@@ -83,6 +93,11 @@ pub fn client_settings(
     tls.require_pq = config.tls.require_pq;
     tls.pin = config.tls.pin.clone();
     tls.mtls = config.tls.mtls;
+    // The certificate this node presents when the server asks for one. With
+    // mutual TLS on the server side, a client without a certificate is
+    // refused at the handshake.
+    tls.client_cert = config.tls.client_cert.clone();
+    tls.client_key = config.tls.client_key.clone();
 
     Ok(ClientSettings {
         server_name,
@@ -119,6 +134,7 @@ pub fn connect(args: ConnectArgs, config: &Config, json: bool) -> Result<i32> {
             acknowledged = answer.is_ok();
         }
 
+        let session = client.session().cloned();
         let stats = client.stats();
         let rtt = client.rtt();
         client.close();
@@ -136,6 +152,9 @@ pub fn connect(args: ConnectArgs, config: &Config, json: bool) -> Result<i32> {
             bytes_sent: stats.path.sent_packets,
             bytes_received: stats.path.sent_plpmtud_probes,
             acknowledged,
+            session_accepted: session.is_some(),
+            client_identity: session.as_ref().and_then(|info| info.client.clone()),
+            authenticated: session.as_ref().is_some_and(|info| info.authenticated),
         })
     })?;
 
@@ -147,6 +166,22 @@ pub fn connect(args: ConnectArgs, config: &Config, json: bool) -> Result<i32> {
         println!("rtt             : {:.3} ms", value.rtt_ms);
         println!("packets sent    : {}", value.bytes_sent);
         println!("plpmtud probes  : {}", value.bytes_received);
+        println!(
+            "session         : {}",
+            if value.session_accepted {
+                "accepted by the server"
+            } else {
+                "NOT accepted"
+            }
+        );
+        println!(
+            "client identity : {}",
+            match (&value.client_identity, value.authenticated) {
+                (Some(identity), true) => format!("{identity} (authenticated by certificate)"),
+                (_, true) => "authenticated".to_string(),
+                _ => "anonymous — the server did not ask for a certificate".to_string(),
+            }
+        );
         if value.acknowledged {
             println!("probe           : acknowledged");
         }

@@ -28,6 +28,13 @@ resume_dir = "./resume"
 compress = true
 # Act as a blind relay: the bodies of the messages are never stored.
 e2ee_relay = false
+# Give every authenticated client a directory of its own, under `file_dir`,
+# named after the common name of its certificate. Two clients that send a
+# file with the same name therefore never meet on the same path.
+isolate_clients = true
+# Refuse to overwrite a file that is already stored. The resumption of the
+# same transfer is not an overwrite and is always accepted.
+refuse_overwrite = true
 
 [tls]
 # The certificate chain and the private key of the server, in PEM.
@@ -35,8 +42,18 @@ e2ee_relay = false
 # key = "~/.accesspq/pki/certs/server.local.key"
 # The ALPN token.
 alpn = "accesspq"
-# Require a certificate from the clients.
-mtls = false
+# Require a certificate from the clients. Enabled by default: a node that
+# accepts files must know who sent them. Turning it off lets any peer that
+# reaches the listener deposit and read files, and `config validate` says so.
+mtls = true
+# Accept a client that presents no certificate, even when `mtls` is on.
+# Disabled by default: such a client has no identity, so its files cannot be
+# isolated from the files of the others.
+allow_unauthenticated_clients = false
+# The certificate this node presents when *it* connects to a server, and its
+# private key. Mutual TLS is symmetric: the client authenticates too.
+# client_cert = "~/.accesspq/pki/certs/client.local.crt"
+# client_key = "~/.accesspq/pki/certs/client.local.key"
 # The authority that signs the client certificates.
 # ca = "~/.accesspq/pki/ca.crt"
 # Require the post-quantum hybrid key exchange. Disabling it makes the

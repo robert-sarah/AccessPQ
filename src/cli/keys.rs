@@ -203,6 +203,12 @@ pub enum PkiAction {
         /// The algorithm of the key.
         #[arg(long, default_value = "p256")]
         key_type: String,
+        /// What the certificate may be used for: `server`, `client` or `both`.
+        ///
+        /// `client` is what mutual TLS asks for on the client side; `both`
+        /// (the default) suits a device that serves and connects.
+        #[arg(long, default_value = "both")]
+        usage: String,
         /// Directory of the authority.
         #[arg(short, long)]
         root: Option<PathBuf>,
@@ -290,14 +296,17 @@ pub fn pki(args: PkiArgs, config: &Config, json: bool) -> Result<i32> {
             days,
             sans,
             key_type,
+            usage,
             root,
         } => {
             let pki = open_pki(root)?;
             let key_type = crate::pki::KeyType::parse(&key_type)?;
-            let record = pki.issue(&common_name, days, &sans, key_type)?;
+            let usage = crate::pki::Usage::parse(&usage)?;
+            let record = pki.issue_for(&common_name, days, &sans, key_type, usage)?;
             crate::cli::output(json, &record, |value| {
                 println!("common name     : {}", value.common_name);
                 println!("serial          : {}", value.serial);
+                println!("valid from      : {}", value.not_before);
                 println!("valid until     : {}", value.not_after);
                 println!("fingerprint     : {}", value.fingerprint);
                 if !value.sans.is_empty() {
@@ -360,12 +369,44 @@ pub fn pki(args: PkiArgs, config: &Config, json: bool) -> Result<i32> {
         PkiAction::List { root } => {
             let pki = open_pki(root)?;
             let records = pki.list()?;
+            // The validity that is shown is the one written in each
+            // certificate, read back from the file. The index is a cache:
+            // when the two disagree, the certificate wins and the difference
+            // is reported.
+            let authority = pki.authority_validity().ok();
             crate::cli::output(json, &records, |values| {
-                for record in values {
+                if let Some((_, not_after)) = authority {
                     println!(
-                        "{:<32} {:<12} {}",
+                        "authority valid until {}{}",
+                        crate::util::format_rfc3339(not_after),
+                        if crate::util::now_secs() >= not_after {
+                            "  (EXPIRED)"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                for record in values {
+                    let declared = pki
+                        .certificate_validity(&record.common_name)
+                        .ok()
+                        .map(|(_, end)| crate::util::format_rfc3339(end));
+                    let validity = declared.unwrap_or_else(|| record.not_after.clone());
+                    let expired = pki
+                        .certificate_validity(&record.common_name)
+                        .ok()
+                        .is_some_and(|(_, end)| crate::util::now_secs() >= end);
+                    println!(
+                        "{:<32} {:<12} until {:<22} {}",
                         record.common_name,
-                        if record.revoked { "revoked" } else { "valid" },
+                        if record.revoked {
+                            "revoked"
+                        } else if expired {
+                            "EXPIRED"
+                        } else {
+                            "valid"
+                        },
+                        validity,
                         record.fingerprint
                     );
                 }
