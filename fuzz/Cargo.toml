@@ -20,7 +20,7 @@ arbitrary = { version = "=1.4.2", features = ["derive"] }
 path = ".."
 
 [dependencies.serde_json]
-version = "=1.0.154"
+version = "=1.0.158"
 
 # The fuzzing targets are not part of the release build.
 [profile.release]
