@@ -21,6 +21,7 @@ reports are produced by the same binary, with no external service.
 
 - [Features](#features)
 - [Installation](#installation)
+- [Running the program](#running-the-program)
 - [Quick start](#quick-start)
 - [The commands](#the-commands)
 - [Configuration](#configuration)
@@ -40,14 +41,16 @@ reports are produced by the same binary, with no external service.
 | Area | What AccessPQ does |
 |---|---|
 | Transport | QUIC v1 over UDP, TLS 1.3 only, `X25519MLKEM768` hybrid key exchange, TCP+TLS fallback |
+| Authentication | Mutual TLS **on by default**: every client presents a certificate, and is refused — and told so — when it does not |
 | Messaging | APQ-MP: framed protocol, selective ACKs, credit based flow control, rate limiting, deduplication |
 | Transfer | APQ-FT: parallel chunk streams, zstd compression, BLAKE3 integrity, resumable transfers |
+| File storage | One directory per client certificate, and no upload ever overwrites a stored file |
 | Encryption | Application layer AEAD (AES-256-GCM or ChaCha20-Poly1305), Double Ratchet with an ML-KEM-768 step, safety numbers |
-| PKI | Local X.509 authority: issuance, revocation, CRL, PEM/DER export |
+| PKI | Local X.509 authority: issuance, revocation, CRL, PEM/DER export, bounded validity |
 | Identities | Ed25519 + X25519 + ML-KEM-768 identities, encrypted export, out-of-band verification |
 | First launch | An identity is offered on an interactive terminal, and never imposed on a script |
 | Directories | Local nicknames, the signed directory of an organisation (CA), and an optional federated directory (opt-in) |
-| Audit | Hash chained, Ed25519 signed audit trail with a retention policy |
+| Audit | Hash chained, Ed25519 signed audit trail, with a signed anchor that makes a truncation visible |
 | Compliance | GDPR, ISO/IEC 27001, NIST CSF and ANSSI reports, in text and in PDF |
 | Supply chain | SPDX 2.3 bill of materials, signed provenance manifests |
 | Observability | Prometheus metrics, JSON API and gRPC control plane (Go) |
@@ -77,6 +80,15 @@ cd accesspq-2.0.0-linux-x86_64-musl
 ./bin/accesspq version
 ```
 
+On **Windows**, the archive is a zip, and the executable carries the
+`.exe` extension:
+
+```powershell
+Expand-Archive accesspq-2.0.0-windows-x86_64.zip
+cd accesspq-2.0.0-windows-x86_64
+.\bin\accesspq.exe version
+```
+
 The `SHA256SUMS` file holds the digest of every archive, and every archive
 holds the bill of materials of the binaries. The details — the quarantine of
 macOS, the state of the node, the control plane — are in
@@ -94,6 +106,20 @@ cargo build --release
 The build needs a Rust toolchain (1.89 or later, edition 2024) and a C
 compiler for the cryptographic backends.
 
+On Windows, the same three commands build `target\release\accesspq.exe`:
+
+```powershell
+git clone https://github.com/robert-sarah/accesspq
+cd accesspq
+cargo build --release
+.\target\release\accesspq.exe version
+```
+
+The Windows build needs, in addition, the *Visual Studio Build Tools* (the
+MSVC linker) and NASM for the assembly of the cryptographic backend. The
+gnu toolchain works too, and it is the one the released archive is built
+with.
+
 `scripts/build-release.sh` builds the node for every platform from a Linux
 machine, and `.github/workflows/release.yml` builds the archives on native
 runners — the way to publish a release.
@@ -107,14 +133,152 @@ go build -o bin/accesspq-control ./cmd/accesspq-control
 
 ---
 
+## Running the program
+
+AccessPQ is a single executable. There is no service to install, no registry
+key to write and no runtime to deploy: the program is started from a
+terminal, and its state lives in `~/.accesspq` — `%USERPROFILE%\.accesspq`
+on Windows.
+
+The only thing that changes from one platform to the next is **how a program
+in the current directory is named and started**. The current directory is
+never on the `PATH`, so the bare name `accesspq` is not enough: the shell has
+to be told *where* the program is.
+
+| Platform | The executable | How to run it |
+|---|---|---|
+| Linux | `accesspq` | `./accesspq version` |
+| macOS | `accesspq` | `./accesspq version` |
+| Windows, PowerShell | `accesspq.exe` | `.\accesspq.exe version` |
+| Windows, `cmd.exe` | `accesspq.exe` | `accesspq.exe version` |
+
+`./` and `.\` mean *in this directory*. They are required on Linux and macOS,
+and on PowerShell; `cmd.exe` searches the current directory first, so the
+prefix can be dropped there — but writing it always works, and it is what
+the examples below do.
+
+### Linux and macOS
+
+```bash
+tar -xzf accesspq-2.0.0-linux-x86_64-musl.tar.gz
+cd accesspq-2.0.0-linux-x86_64-musl
+
+./bin/accesspq version          # the ./ is not optional
+./bin/accesspq --help
+```
+
+To drop the prefix, put the directory on the `PATH`:
+
+```bash
+export PATH="$PWD/bin:$PATH"      # for this shell
+accesspq version
+
+# or, for good:
+sudo install -m 0755 bin/accesspq /usr/local/bin/accesspq
+accesspq version
+```
+
+### Windows, PowerShell
+
+PowerShell never runs a program from the current directory without an
+explicit path — this is a deliberate security rule, not a bug. The prefix is
+`.\`, and the extension `.exe` is part of the name:
+
+```powershell
+Expand-Archive accesspq-2.0.0-windows-x86_64.zip
+cd accesspq-2.0.0-windows-x86_64
+
+.\bin\accesspq.exe version     # the .\ is not optional
+.\bin\accesspq.exe --help
+```
+
+Note that in PowerShell, `./bin/accesspq.exe` **also works**: PowerShell
+accepts both separators. `cmd.exe` does not — use `\` there.
+
+To drop the prefix, add the directory to the `PATH`, for this shell or for
+good:
+
+```powershell
+$env:Path += ";$PWD\bin"                 # for this shell
+.\bin\accesspq.exe version
+
+[Environment]::SetEnvironmentVariable(      # for good, for this user
+    "Path",
+    [Environment]::GetEnvironmentVariable("Path", "User") + ";$PWD\bin",
+    "User")
+```
+
+### Windows, `cmd.exe`
+
+```bat
+powershell -Command "Expand-Archive accesspq-2.0.0-windows-x86_64.zip ."
+cd accesspq-2.0.0-windows-x86_64
+
+.\bin\accesspq.exe version
+set PATH=%PATH%;%CD%\bin
+accesspq.exe version
+```
+
+### The paths, in the configuration file
+
+The configuration accepts both separators on every platform, but a
+backslash is an escape character inside a TOML string. Forward slashes work
+everywhere and save the trouble:
+
+```toml
+# Windows — both forms are accepted
+cert = "C:/Users/alice/.accesspq/pki/certs/server.crt"
+cert = "C:\\Users\\alice\\.accesspq\\pki\\certs\\server.crt"
+
+# A relative path is resolved from the directory the command runs in.
+file_dir = "./incoming"
+```
+
+`~` is expanded to the home directory on every platform — `C:\Users\alice`
+on Windows.
+
+### Where the state lives
+
+| Platform | The state directory |
+|---|---|
+| Linux, macOS | `~/.accesspq` |
+| Windows | `%USERPROFILE%\.accesspq` |
+
+It holds the identities, the certificate authority, the audit trail and the
+resume state of the interrupted transfers. It is created at the first run,
+with owner-only permissions.
+
+### Running the server on Windows
+
+```powershell
+.\accesspq.exe --config .\accesspq.toml serve --listen 0.0.0.0:4433
+```
+
+Windows Defender Firewall asks for permission the first time a program
+listens on a port: accept it for the private networks, or open the port
+yourself. The transport is QUIC, so it is **UDP** port 4433 that has to be
+allowed, and not TCP.
+
+---
+
 ## Quick start
 
-### 1. Create a certificate authority and a server certificate
+**Mutual TLS is enabled by default**: the server authenticates its clients,
+so a deployment needs a client certificate as much as a server one. The four
+steps below issue both, and they are the same on every platform — on
+Windows, replace `accesspq` with `.\accesspq.exe`.
+
+### 1. Create a certificate authority, a server certificate and a client certificate
 
 ```bash
 accesspq pki init "My Organisation CA"
 accesspq pki issue server.example.com --days 365 --san server.example.com
+accesspq pki issue laptop --days 365 --usage client
 ```
+
+`--usage client` gives the certificate the `clientAuth` extended key usage,
+which is what a server asks of its clients. The default, `--usage both`,
+suits a machine that serves and connects.
 
 ### 2. Write a configuration
 
@@ -123,12 +287,21 @@ accesspq pki issue server.example.com --days 365 --san server.example.com
 [server]
 listen = "0.0.0.0:4433"
 file_dir = "./incoming"
+# One directory per client certificate, and no upload ever replaces a
+# stored file. Both are the default; they are written here to be seen.
+isolate_clients = true
+refuse_overwrite = true
 
 [tls]
 cert = "~/.accesspq/pki/certs/server.example.com.crt"
 key  = "~/.accesspq/pki/certs/server.example.com.key"
 ca   = "~/.accesspq/pki/ca.crt"
+# The server requires a certificate from every client.
+mtls = true
 require_pq = true
+# The certificate this machine presents when *it* connects to a server.
+client_cert = "~/.accesspq/pki/certs/laptop.crt"
+client_key  = "~/.accesspq/pki/certs/laptop.key"
 
 [client]
 ca  = "~/.accesspq/pki/ca.crt"
@@ -142,6 +315,37 @@ accesspq serve                       # in one terminal
 accesspq connect --server 127.0.0.1:4433
 accesspq msg publish --server 127.0.0.1:4433 --topic alerts --body "hello"
 accesspq transfer upload --server 127.0.0.1:4433 --file report.pdf
+accesspq transfer download --server 127.0.0.1:4433 --file report.pdf --output-dir ./downloads
+```
+
+The connection is authenticated on both sides, and `connect` says so:
+
+```console
+$ accesspq connect --server 127.0.0.1:4433
+server          : 127.0.0.1:4433
+alpn            : accesspq
+key exchange    : X25519MLKEM768
+session         : accepted by the server
+client identity : laptop (authenticated by certificate)
+```
+
+A client with no certificate, or with one the authority did not sign, is
+refused — and **it is told so**:
+
+```console
+$ accesspq connect --server 127.0.0.1:4433
+accesspq: security violation: the server closed the connection before
+accepting the session: check that it accepts your certificate
+(mutual TLS is on by default)
+```
+
+The files that were sent are stored under the name of the client that sent
+them, and sending a file under a name that is taken is refused:
+
+```
+incoming/
+└── laptop/
+    └── report.txt
 ```
 
 ### 4. Check the deployment
@@ -149,6 +353,7 @@ accesspq transfer upload --server 127.0.0.1:4433 --file report.pdf
 ```bash
 accesspq test                        # the built-in diagnostics
 accesspq config validate             # the configuration audit
+accesspq audit verify                # the audit trail and its anchor
 accesspq compliance report --framework rgpd --format pdf --output report.pdf
 ```
 
@@ -345,6 +550,19 @@ has no place in a file that is often shared.
 ## Security model
 
 * **TLS 1.3 only.** TLS 1.2 and below are refused.
+* **Mutual TLS by default.** Every client presents a certificate that the
+  authority signed, and the server refuses the connection otherwise. The
+  refusal is reported to the client, and not only written in the log of the
+  server. Turning `tls.mtls` off is an explicit downgrade, and
+  `accesspq config validate` reports it as a warning.
+* **The files are isolated per client.** Every authenticated client has a
+  directory of its own under `server.file_dir`, named after the common name
+  of its certificate. The listing and the download are scoped the same way.
+* **No anonymous overwrite.** An upload never replaces a file that is
+  already stored — the file is opened with `create_new`, so two uploads
+  racing for the same name cannot both win. The only exceptions concern the
+  very file the transfer itself created: the resumption of the same
+  transfer, and the restart of an interrupted one.
 * **Post-quantum hybrid key exchange.** When `tls.require_pq` is set — and it
   is by default — the only offered group is `X25519MLKEM768`, so a completed
   handshake *proves* that the hybrid exchange was used. The setting cannot be
@@ -359,9 +577,14 @@ has no place in a file that is often shared.
 * **End-to-end encryption.** The conversations use a Double Ratchet whose
   every step mixes an X25519 Diffie-Hellman with an ML-KEM-768 shared secret.
 * **Audit trail.** Every security relevant event is appended to a hash
-  chained, Ed25519 signed log.
+  chained, Ed25519 signed log. Each append also writes a **signed anchor**
+  that states how many records the trail holds: a trail that was truncated
+  is refused by `accesspq audit verify`, instead of being declared valid.
 * **Path sanitisation.** Every file name that comes from the network is
   sanitised before it reaches the filesystem.
+* **Bounded validity.** A certificate never outlives the authority that
+  signed it, the announced validity is the one written in the certificate,
+  and an absurd validity period is refused instead of being written.
 
 The details, and the threats that are *not* covered, are described in
 [SECURITY.md](SECURITY.md).
@@ -395,8 +618,19 @@ make chat-e2e
 make identity-e2e
 ```
 
-The suite holds 177 unit tests, 11 integration tests and 8 property tests
-in Rust, 77 tests in Python, and the unit tests of the control plane.
+The suite holds 192 unit tests, 13 integration tests and 8 property tests
+in Rust, 101 tests in Python, and the unit tests of the control plane.
+
+Some Python tests need something the machine may not have — `tcpdump`, the
+right to capture network traffic, scapy, or the Go toolchain for the control
+plane. They are **skipped with the reason** instead of failing, and the
+header of the report says what was detected:
+
+```console
+accesspq capabilities: root=False capture=False tcpdump=no scapy=no go=no
+SKIPPED [7] the control plane binary is not built and the Go toolchain was not found
+SKIPPED [1] tcpdump is not installed: install it (apt-get install tcpdump) to run the capture tests
+```
 
 The protocol is fuzzed with `cargo fuzz`:
 
